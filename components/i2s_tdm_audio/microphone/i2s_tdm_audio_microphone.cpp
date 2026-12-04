@@ -36,6 +36,12 @@ static const size_t PREROLL_MAX_CHUNKS_PER_CYCLE = 8;
 // Если после взведения (wake word) микрофон не стартовал за это время —
 // реплей отменяется (иначе отложенный старт mww получил бы реплей wake-слова).
 static const uint32_t PREROLL_ARM_EXPIRE_MS = 1500;
+// Тишина, отправляемая ПЕРЕД реплеем: тракт HA (SPEEX AGC + VAD) рассчитан на
+// поток, начинающийся с тишины. Речь сразу в первом чанке (×13 volume) —
+// и SPEEX AGC роняет усиление, и VAD не успевает «остыть»: реплей без
+// тишины-префикса распознаётся STT, но не проходит VAD. 500 мс шлются темпом
+// 8× (~62 мс реального времени) — на задержку почти не влияет.
+static const uint32_t PREROLL_SILENCE_PREFIX_MS = 500;
 
 enum MicrophoneEventGroupBits : uint32_t {
   COMMAND_STOP = (1 << 0),
@@ -280,7 +286,6 @@ void I2STDMAudioMicrophone::arm_preroll() {
     return;
   this->preroll_take_since_arm_.store(false);
   this->preroll_consume_request_.store(false);
-  this->preroll_arm_epoch_.fetch_add(1);
   this->preroll_armed_ms_.store(millis());
   this->preroll_armed_.store(true);
   ESP_LOGD(TAG, "Pre-roll armed");
@@ -311,46 +316,36 @@ void I2STDMAudioMicrophone::preroll_consume_arm_() {
   const uint32_t age = millis() - armed_ms;
   if (age > PREROLL_ARM_EXPIRE_MS) {
     ESP_LOGW(TAG, "Pre-roll armed but the consumer change happened %u ms later, replay skipped", (unsigned) age);
+    // Публикация была заморожена с момента взвода — пропускаем накопленный
+    // backlog, чтобы «задержанный» звук не вылился пачкой после разморозки.
+    this->preroll_read_idx_ = this->preroll_head_;
+    this->preroll_read_counter_ = this->preroll_total_;
     return;
   }
 
   const size_t preroll_samples = (size_t) this->preroll_ms_ * this->sample_rate_ / 1000;
-  // В момент взвода в кольце валидны только последние min(total, capacity) сэмплов
-  const uint64_t arm_total = this->preroll_arm_total_;
-  const size_t valid = (size_t) std::min<uint64_t>(arm_total, this->preroll_capacity_);
+  // В кольце валидны только последние min(total, capacity) сэмплов.
+  // Отматываемся от ТЕКУЩЕЙ позиции записи (consume выполняется в контексте
+  // mic_task — единственного писателя): реплей = [сейчас-2с .. сейчас], а за
+  // ним сразу живой звук — без дубля хвоста wake-слова между реплеем и live.
+  const uint64_t total_now = this->preroll_total_;
+  const size_t valid = (size_t) std::min<uint64_t>(total_now, this->preroll_capacity_);
   const size_t want = std::min(valid, preroll_samples);
   if (want == 0)
     return;
 
-  // Отматываем чтение на want сэмплов назад от позиции записи НА МОМЕНТ ВЗВОДА
-  // (детекта wake-слова): подписчики получат [взвод-2с .. взвод], затем звук,
-  // записанный после взвода, и дальше — живой поток. Фраза активации попадает
-  // в поток целиком.
-  this->preroll_read_idx_ = (this->preroll_arm_head_ + this->preroll_capacity_ - want) % this->preroll_capacity_;
-  this->preroll_read_counter_ = arm_total - want;
+  this->preroll_read_idx_ = (this->preroll_head_ + this->preroll_capacity_ - want) % this->preroll_capacity_;
+  this->preroll_read_counter_ = total_now - want;
+  this->preroll_silence_left_ = (size_t) PREROLL_SILENCE_PREFIX_MS * this->sample_rate_ / 1000;
   this->preroll_replay_active_ = true;
   this->preroll_replay_started_ms_ = millis();
   ESP_LOGI(TAG, "Pre-roll: replaying %u ms of audio recorded before the wake word",
            (unsigned) (want * 1000 / this->sample_rate_));
 }
 
-void I2STDMAudioMicrophone::preroll_arm_snapshot_() {
-  // Снимок позиции записи на момент взвода. Берётся в контексте mic_task
-  // (единственный писатель preroll_head_/preroll_total_), чтобы не ловить
-  // разрывы при чтении 64-битного счётчика из другого потока.
-  this->preroll_arm_head_ = this->preroll_head_;
-  this->preroll_arm_total_ = this->preroll_total_;
-  this->preroll_snapshot_epoch_ = this->preroll_arm_epoch_.load();
-}
-
 void I2STDMAudioMicrophone::preroll_task_cycle_() {
   if (!this->preroll_armed_.load())
     return;
-  // Новый взвод (epoch сменился) — переснимаем позицию записи.
-  if (this->preroll_snapshot_epoch_ != this->preroll_arm_epoch_.load()) {
-    this->preroll_arm_snapshot_();
-    return;
-  }
   if (this->preroll_consume_request_.exchange(false)) {
     this->preroll_consume_arm_();
     return;
@@ -358,6 +353,10 @@ void I2STDMAudioMicrophone::preroll_task_cycle_() {
   if ((uint32_t) (millis() - this->preroll_armed_ms_.load()) > PREROLL_ARM_EXPIRE_MS) {
     this->preroll_armed_.store(false);
     this->preroll_take_since_arm_.store(false);
+    // Публикация была заморожена с момента взвода: пропускаем накопленный
+    // backlog и продолжаем живым потоком, не выливая «задержанный» звук.
+    this->preroll_read_idx_ = this->preroll_head_;
+    this->preroll_read_counter_ = this->preroll_total_;
     ESP_LOGD(TAG, "Pre-roll arm expired without a consumer change");
   }
 }
@@ -367,7 +366,35 @@ void I2STDMAudioMicrophone::preroll_publish_(std::vector<uint8_t> &chunk) {
   // затем — обычный режим (по одному свежему чанку за цикл). Чанки собираются как
   // TDM-фреймы (int16 в слоте 0, остальные слоты нулевые) — формат идентичен
   // живому потоку: voice_assistant и micro_wake_word читают только канал 0.
+  //
+  // Пока взвод не потреблён (между wake-детектом и сменой потребителя) публикация
+  // ЗАМОРОЖЕНА: живой хвост wake-слова не должен уходить в HA до отмотки — иначе
+  // он дублируется в начале реплея, а его громкий первый чанк «встревоживает»
+  // SPEEX AGC в HA (тот роняет усиление, и VAD перестаёт видеть речь).
+  if (this->preroll_armed_.load() && !this->preroll_replay_active_) {
+    return;
+  }
+
   size_t published_chunks = 0;
+
+  // Префикс-тишина перед реплеем: HA-тракт (SPEEX AGC + silero VAD) настроен на
+  // поток, начинающийся с тишины — так жила система до пре-ролла.
+  if (this->preroll_replay_active_ && (this->preroll_silence_left_ > 0)) {
+    while ((published_chunks < PREROLL_MAX_CHUNKS_PER_CYCLE) && (this->preroll_silence_left_ > 0)) {
+      const size_t k = std::min(this->preroll_chunk_samples_, this->preroll_silence_left_);
+      chunk.resize(k * FRAME_SZ);
+      memset(chunk.data(), 0, k * FRAME_SZ);
+      this->data_callbacks_.call(chunk);
+      this->preroll_silence_left_ -= k;
+      published_chunks++;
+    }
+    if (this->preroll_silence_left_ > 0) {
+      // Тишину ещё не дослали — реплей начнётся в следующем цикле
+      this->preroll_replaying_.store(true);
+      return;
+    }
+  }
+
   while (published_chunks < PREROLL_MAX_CHUNKS_PER_CYCLE) {
     const size_t backlog = (size_t) (this->preroll_total_ - this->preroll_read_counter_);
     if (backlog == 0)
@@ -410,13 +437,8 @@ void I2STDMAudioMicrophone::mic_task(void *params) {
 
     // Взведённый пре-ролл (wake word), путь ПЕРЕЗАПУСКА задачи: потребители
     // разошлись по времени (mww успел полностью остановить микрофон до старта
-    // voice_assistant). Если взвод случился, пока задача стояла — берём снимок
-    // прямо сейчас и отматываем чтение назад ДО первой публикации.
+    // voice_assistant). Отматываем чтение назад ДО первой публикации.
     if (mic->preroll_buf_ != nullptr) {
-      if (mic->preroll_armed_.load() &&
-          (mic->preroll_snapshot_epoch_ != mic->preroll_arm_epoch_.load())) {
-        mic->preroll_arm_snapshot_();
-      }
       mic->preroll_consume_arm_();
     }
 
@@ -439,9 +461,9 @@ void I2STDMAudioMicrophone::mic_task(void *params) {
 
     while (!(xEventGroupGetBits(mic->event_group_) & MicrophoneEventGroupBits::COMMAND_STOP)) {
       if (mic->data_callbacks_.size() > 0) {
-        // Пре-ролл, основной путь (задача НЕ перезапускается): ждём снимок
-        // позиции записи (первый цикл после взвода), затем — отмотку по факту
-        // смены потребителя (флаг ставит stop() от micro_wake_word).
+        // Пре-ролл, основной путь (задача НЕ перезапускается): ждём отмотки
+        // по факту смены потребителя (флаг ставит stop() от micro_wake_word),
+        // до этого публикация в preroll_publish_ заморожена.
         if (mic->preroll_buf_ != nullptr) {
           mic->preroll_task_cycle_();
         }

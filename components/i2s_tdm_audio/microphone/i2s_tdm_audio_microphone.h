@@ -65,9 +65,7 @@ class I2STDMAudioMicrophone : public I2STDMAudioIn, public microphone::Microphon
   void preroll_append_(const uint8_t *data, size_t len);
   void preroll_consume_arm_();
   void preroll_publish_(std::vector<uint8_t> &chunk);
-  /// Снимок позиции записи на момент взвода (только из mic_task).
-  void preroll_arm_snapshot_();
-  /// Каждый цикл задачи: снимок -> отмотка по факту смены потребителя -> истечение взвода.
+  /// Каждый цикл задачи: отмотка по факту смены потребителя -> истечение взвода.
   void preroll_task_cycle_();
 
   SemaphoreHandle_t active_listeners_semaphore_{nullptr};
@@ -108,15 +106,9 @@ class I2STDMAudioMicrophone : public I2STDMAudioIn, public microphone::Microphon
   // нового: start() ставит take_since_arm, stop() (mww) — consume_request.
   std::atomic<bool> preroll_take_since_arm_{false};
   std::atomic<bool> preroll_consume_request_{false};
-  // Версия взвода: растёт при каждом arm_preroll(). mic_task сравнивает её с
-  // версией своего снимка и переснимает позицию записи, если взвод повторился.
-  std::atomic<uint32_t> preroll_arm_epoch_{0};
-  // Снимок позиции записи на момент взвода (только mic_task — без гонок):
-  // реплей отматывается на preroll_ms назад ОТ МОМЕНТА ДЕТЕКТА, а не от текущей
-  // позиции, чтобы фраза активации гарантированно попала в поток.
-  size_t preroll_arm_head_{0};
-  uint64_t preroll_arm_total_{0};
-  uint32_t preroll_snapshot_epoch_{0};
+  // Тишина (сэмплов), отправляемая перед реплеем: тракт HA (SPEEX AGC + VAD)
+  // рассчитан на поток, начинающийся с тишины.
+  size_t preroll_silence_left_{0};
 };
 
 }  // namespace i2s_tdm_audio
