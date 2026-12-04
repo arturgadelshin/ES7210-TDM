@@ -40,10 +40,12 @@ class I2STDMAudioMicrophone : public I2STDMAudioIn, public microphone::Microphon
   /// Буфер пишется уже после всей обработки драйвера (калибровка усиления,
   /// усреднение 4 микрофонов, DC-фильтр) и хранится в PSRAM.
   void set_preroll(uint32_t preroll_ms) { this->preroll_ms_ = preroll_ms; }
-  /// Взвести пре-ролл: при СЛЕДУЮЩЕМ старте микрофона сначала будет отправлено
-  /// preroll_ms аудио, записанного до старта, а затем живой звук.
+  /// Взвести пре-ролл: при смене потребителя микрофона (micro_wake_word уходит,
+  /// voice_assistant подключается — задача драйвера может при этом как
+  /// перезапуститься, так и продолжить работу) сначала будет отправлено
+  /// preroll_ms аудио, записанного ДО детекта, а затем живой звук.
   /// Вызывать из автоматизации on_wake_word_detected, ДО voice_assistant.start.
-  /// Если микрофон не стартует в течение ~1.5 с — взведение само отменяется.
+  /// Если смена потребителя не происходит в течение ~1.5 с — взведение само отменяется.
   void arm_preroll();
   /// true, пока отправляется записанный ранее (реплицируемый) звук, а не живой.
   /// Используется в on_data, чтобы не кормить дубликатами сборщик датасета wake-слова.
@@ -63,6 +65,10 @@ class I2STDMAudioMicrophone : public I2STDMAudioIn, public microphone::Microphon
   void preroll_append_(const uint8_t *data, size_t len);
   void preroll_consume_arm_();
   void preroll_publish_(std::vector<uint8_t> &chunk);
+  /// Снимок позиции записи на момент взвода (только из mic_task).
+  void preroll_arm_snapshot_();
+  /// Каждый цикл задачи: снимок -> отмотка по факту смены потребителя -> истечение взвода.
+  void preroll_task_cycle_();
 
   SemaphoreHandle_t active_listeners_semaphore_{nullptr};
   EventGroupHandle_t event_group_{nullptr};
@@ -96,6 +102,21 @@ class I2STDMAudioMicrophone : public I2STDMAudioIn, public microphone::Microphon
   std::atomic<bool> preroll_replaying_{false};
   bool preroll_replay_active_{false};
   uint32_t preroll_replay_started_ms_{0};
+  // Смена потребителя: start()/stop() — семафор-счётчик слушателей, задача
+  // драйвера при смене micro_wake_word -> voice_assistant НЕ перезапускается.
+  // Поэтому взвод потребляется по факту ухода старого слушателя ПОСЛЕ прихода
+  // нового: start() ставит take_since_arm, stop() (mww) — consume_request.
+  std::atomic<bool> preroll_take_since_arm_{false};
+  std::atomic<bool> preroll_consume_request_{false};
+  // Версия взвода: растёт при каждом arm_preroll(). mic_task сравнивает её с
+  // версией своего снимка и переснимает позицию записи, если взвод повторился.
+  std::atomic<uint32_t> preroll_arm_epoch_{0};
+  // Снимок позиции записи на момент взвода (только mic_task — без гонок):
+  // реплей отматывается на preroll_ms назад ОТ МОМЕНТА ДЕТЕКТА, а не от текущей
+  // позиции, чтобы фраза активации гарантированно попала в поток.
+  size_t preroll_arm_head_{0};
+  uint64_t preroll_arm_total_{0};
+  uint32_t preroll_snapshot_epoch_{0};
 };
 
 }  // namespace i2s_tdm_audio
