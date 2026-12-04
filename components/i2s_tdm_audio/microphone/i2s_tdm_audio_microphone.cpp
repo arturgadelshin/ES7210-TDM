@@ -242,7 +242,7 @@ void I2STDMAudioMicrophone::preroll_allocate_() {
   // Ёмкость = пре-ролл + запас: пока позиция чтения догоняет запись (реплей),
   // в кольце параллельно накапливается живой звук, который тоже должен дойти
   // до подписчиков без потери. Запас = половина пре-ролла, но не меньше 500 мс.
-  const uint32_t margin_ms = std::max(this->preroll_ms_ / 2, 500u);
+  const uint32_t margin_ms = std::max(this->preroll_ms_ / 2, (uint32_t) 500);
   const uint32_t capacity_ms = this->preroll_ms_ + margin_ms;
   this->preroll_capacity_ = (size_t) capacity_ms * this->sample_rate_ / 1000;
   this->preroll_chunk_samples_ = (size_t) READ_DURATION_MS * this->sample_rate_ / 1000;
