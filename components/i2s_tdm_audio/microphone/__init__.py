@@ -20,6 +20,7 @@ CONF_CORRECT_DC_OFFSET = "correct_dc_offset"
 CONF_DEBUG = "debug"
 CONF_PREROLL = "preroll"
 CONF_RUN_GAIN = "run_gain"
+CONF_RUN_GAIN_AUTO = "run_gain_auto"
 
 I2STDMAudioMicrophone = i2s_tdm_audio_ns.class_(
     "I2STDMAudioMicrophone", I2STDMAudioIn, microphone.Microphone, cg.Component
@@ -66,6 +67,12 @@ CONFIG_SCHEMA = (
             # речь, а STT нестабилен. Живой поток ВНЕ рана (его слушает
             # micro_wake_word) не усиливается. 1.0 (по умолчанию) = выключено.
             cv.Optional(CONF_RUN_GAIN, default=1.0): cv.positive_float,
+            # АРУ вместо фиксированного коэффициента: устройство само
+            # подбирает усиление во время рана (по RMS реплея, цель ~600 из
+            # 32768, предел x20, мягкий лимит ±24000) и подстраивает его по
+            # live-потоку. При true run_gain игнорируется. Лечит слепоту
+            # silero VAD и пустые транскрипты GigaAM на тихом входе.
+            cv.Optional(CONF_RUN_GAIN_AUTO, default=False): cv.boolean,
         })
     ).extend(cv.COMPONENT_SCHEMA)
 )
@@ -86,3 +93,4 @@ async def to_code(config):
     cg.add(var.set_debug(config[CONF_DEBUG]))
     cg.add(var.set_preroll(config[CONF_PREROLL]))
     cg.add(var.set_run_gain(config[CONF_RUN_GAIN]))
+    cg.add(var.set_run_gain_auto(config[CONF_RUN_GAIN_AUTO]))

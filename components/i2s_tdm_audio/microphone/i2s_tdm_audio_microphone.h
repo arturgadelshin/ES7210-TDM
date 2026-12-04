@@ -46,6 +46,10 @@ class I2STDMAudioMicrophone : public I2STDMAudioIn, public microphone::Microphon
   /// а GigaAM-rnnt на таком входе выдаёт пустой транскрипт. При gain ~8
   /// (пики ~2400 из 32767, клиппинга нет) и VAD, и STT работают стабильно.
   void set_run_gain(float gain) { this->run_gain_ = gain; }
+  /// АРУ вместо фиксированного коэффициента: устройство само держит нужный
+  /// уровень потока во время рана (цель RMS ~600 из 32768, предел x20,
+  /// мягкий лимит сэмпла ±24000). run_gain при этом игнорируется.
+  void set_run_gain_auto(bool auto_gain) { this->run_gain_auto_ = auto_gain; }
 
 
   /// Пре-ролл: сколько миллисекунд аудио, записанного ДО активации, отправить
@@ -124,7 +128,15 @@ class I2STDMAudioMicrophone : public I2STDMAudioIn, public microphone::Microphon
   size_t preroll_silence_left_{0};
   // --- Усиление потока во время рана (для HA-контура) ---
   float run_gain_{1.0f};
+  // АРУ: усиление выбирается автоматически (по RMS реплея) и подстраивается
+  // по live-потоку. При true параметр run_gain игнорируется.
+  bool run_gain_auto_{false};
   std::atomic<bool> run_gain_active_{false};
+  // Текущий коэффициент усиления (при АРУ — обновляется на границах окна).
+  float agc_gain_{1.0f};
+  // Окно АРУ live-потока: сумма квадратов и число сэмплов УСИЛЕННЫХ данных.
+  float agc_energy_{0.0f};
+  size_t agc_samples_{0};
   // Счётчик кольца на момент старта mic_task: отмотка реплея не уходит
   // глубже, чем записано с последнего старта задачи (защита от хвостов
   // прошлых ранов в кольце, когда задача стояла).
