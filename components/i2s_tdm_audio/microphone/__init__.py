@@ -18,6 +18,7 @@ DEPENDENCIES = ["i2s_tdm_audio"]
 CONF_CALIBRATION = "calibration"
 CONF_CORRECT_DC_OFFSET = "correct_dc_offset"
 CONF_DEBUG = "debug"
+CONF_PREROLL = "preroll"
 
 I2STDMAudioMicrophone = i2s_tdm_audio_ns.class_(
     "I2STDMAudioMicrophone", I2STDMAudioIn, microphone.Microphone, cg.Component
@@ -51,12 +52,17 @@ CONFIG_SCHEMA = (
             cv.Optional(CONF_CALIBRATION, default=False): cv.boolean,
             cv.Optional(CONF_CORRECT_DC_OFFSET, default=False): cv.boolean,
             cv.Optional(CONF_DEBUG, default=False): cv.boolean,
+            # Пре-ролл: сколько миллисекунд аудио, записанного ДО активации
+            # (wake word), отправить подписчикам при следующем старте микрофона.
+            # 0 (по умолчанию) = выключено. Буфер хранится в PSRAM.
+            # Взводится вызовом id(<mic>).arm_preroll() из автоматизации
+            # on_wake_word_detected перед voice_assistant.start.
+            cv.Optional(CONF_PREROLL, default="0ms"): cv.positive_time_period_milliseconds,
         })
     ).extend(cv.COMPONENT_SCHEMA)
 )
 
 FINAL_VALIDATE_SCHEMA = _set_stream_limits
-
 
 async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
@@ -70,3 +76,4 @@ async def to_code(config):
     cg.add(var.set_bits_per_sample(config[CONF_BITS_PER_SAMPLE]))
     cg.add(var.set_correct_dc_offset(config[CONF_CORRECT_DC_OFFSET]))
     cg.add(var.set_debug(config[CONF_DEBUG]))
+    cg.add(var.set_preroll(config[CONF_PREROLL]))

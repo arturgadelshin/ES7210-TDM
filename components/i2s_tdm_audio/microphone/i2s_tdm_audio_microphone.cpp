@@ -8,6 +8,9 @@
 #include "esphome/core/log.h"
 #include "esphome/components/audio/audio.h"
 
+#include <algorithm>
+#include <esp_heap_caps.h>
+
 namespace esphome {
 namespace i2s_tdm_audio {
 
@@ -22,6 +25,17 @@ static const uint32_t NUM_CHANNELS = 8;
 static const size_t FRAME_SZ = 2 * NUM_CHANNELS;
 
 static const uint8_t MIC_SLOTS[4] = {0, 4, 2, 6};
+
+// === Пре-ролл ===
+// Темп "догона": сколько чанков (по READ_DURATION_MS каждый) отправлять за один
+// 16-мс цикл задачи, пока позади живого звука. 8 = ~8х реального времени:
+// 2 секунды пре-ролла уходят в HA примерно за 300 мс. I2S при этом читается как
+// обычно (реальный темп), поэтому DMA не переполняется, а кольцевой буфер VA
+// (512 мс) не успевает затереть начало пре-ролла.
+static const size_t PREROLL_MAX_CHUNKS_PER_CYCLE = 8;
+// Если после взведения (wake word) микрофон не стартовал за это время —
+// реплей отменяется (иначе отложенный старт mww получил бы реплей wake-слова).
+static const uint32_t PREROLL_ARM_EXPIRE_MS = 1500;
 
 enum MicrophoneEventGroupBits : uint32_t {
   COMMAND_STOP = (1 << 0),
@@ -49,6 +63,8 @@ void I2STDMAudioMicrophone::setup() {
   this->audio_stream_info_ = audio::AudioStreamInfo(16, NUM_CHANNELS, this->sample_rate_);
   ESP_LOGI(TAG, "TDM Microphone setup: 16 bits, %d slots, %d Hz",
            NUM_CHANNELS, this->sample_rate_);
+
+  this->preroll_allocate_();
 }
 
 void I2STDMAudioMicrophone::dump_config() {
@@ -58,9 +74,12 @@ void I2STDMAudioMicrophone::dump_config() {
                 "  Bits Per Sample: %d\n"
                 "  Channels: %d\n"
                 "  Sample Rate: %d\n"
-                "  DC offset correction: %s",
+                "  DC offset correction: %s\n"
+                "  Pre-roll: %u ms (%s)",
                 static_cast<int8_t>(this->din_pin_), this->bits_per_sample_,
-                NUM_CHANNELS, this->sample_rate_, YESNO(this->correct_dc_offset_));
+                NUM_CHANNELS, this->sample_rate_, YESNO(this->correct_dc_offset_),
+                (unsigned) this->preroll_ms_,
+                (this->preroll_buf_ != nullptr) ? "PSRAM ring buffer" : "disabled");
 }
 
 bool I2STDMAudioMicrophone::start_driver_() {
@@ -214,6 +233,115 @@ static void apply_gain_(uint8_t *buf, size_t len, const float gain[4]) {
   }
 }
 
+// === Пре-ролл: кольцевой буфер ===
+
+void I2STDMAudioMicrophone::preroll_allocate_() {
+  if (this->preroll_ms_ == 0)
+    return;
+
+  // Ёмкость = пре-ролл + запас: пока позиция чтения догоняет запись (реплей),
+  // в кольце параллельно накапливается живой звук, который тоже должен дойти
+  // до подписчиков без потери. Запас = половина пре-ролла, но не меньше 500 мс.
+  const uint32_t margin_ms = std::max(this->preroll_ms_ / 2, 500u);
+  const uint32_t capacity_ms = this->preroll_ms_ + margin_ms;
+  this->preroll_capacity_ = (size_t) capacity_ms * this->sample_rate_ / 1000;
+  this->preroll_chunk_samples_ = (size_t) READ_DURATION_MS * this->sample_rate_ / 1000;
+  const size_t bytes = this->preroll_capacity_ * sizeof(int16_t);
+
+  this->preroll_buf_ = (int16_t *) heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
+  if (this->preroll_buf_ == nullptr) {
+    ESP_LOGW(TAG, "Pre-roll: PSRAM alloc of %u bytes failed, pre-roll disabled", (unsigned) bytes);
+    this->preroll_ms_ = 0;
+    this->preroll_capacity_ = 0;
+    return;
+  }
+  ESP_LOGI(TAG, "Pre-roll buffer: %u ms (%u samples, %u KB in PSRAM), replay pace %u chunks/cycle",
+           (unsigned) capacity_ms, (unsigned) this->preroll_capacity_, (unsigned) (bytes / 1024),
+           (unsigned) PREROLL_MAX_CHUNKS_PER_CYCLE);
+}
+
+void I2STDMAudioMicrophone::arm_preroll() {
+  if (this->preroll_buf_ == nullptr)
+    return;
+  this->preroll_armed_ms_.store(millis());
+  this->preroll_armed_.store(true);
+  ESP_LOGD(TAG, "Pre-roll armed");
+}
+
+void I2STDMAudioMicrophone::preroll_append_(const uint8_t *data, size_t len) {
+  if (this->preroll_buf_ == nullptr)
+    return;
+  const size_t frames = len / FRAME_SZ;
+  for (size_t f = 0; f < frames; f++) {
+    int16_t s;
+    memcpy(&s, &data[f * FRAME_SZ], 2);
+    this->preroll_buf_[this->preroll_head_] = s;
+    this->preroll_head_ = (this->preroll_head_ + 1) % this->preroll_capacity_;
+    this->preroll_total_++;
+  }
+}
+
+void I2STDMAudioMicrophone::preroll_consume_arm_() {
+  if (this->preroll_buf_ == nullptr)
+    return;
+  if (!this->preroll_armed_.exchange(false))
+    return;
+
+  const uint32_t armed_ms = this->preroll_armed_ms_.load();
+  const uint32_t age = millis() - armed_ms;
+  if (age > PREROLL_ARM_EXPIRE_MS) {
+    ESP_LOGW(TAG, "Pre-roll armed but the microphone restarted %u ms later, replay skipped", (unsigned) age);
+    return;
+  }
+
+  const size_t preroll_samples = (size_t) this->preroll_ms_ * this->sample_rate_ / 1000;
+  // Физически в кольце валидны только последние min(total, capacity) сэмплов
+  const size_t valid = (size_t) std::min<uint64_t>(this->preroll_total_, this->preroll_capacity_);
+  const size_t want = std::min(valid, preroll_samples);
+  if (want == 0)
+    return;
+
+  // Отматываем позицию чтения на want сэмплов назад: подписчики получат аудио,
+  // записанное до старта, а затем — живой звук, накопленный за время реплея.
+  this->preroll_read_idx_ = (this->preroll_head_ + this->preroll_capacity_ - want) % this->preroll_capacity_;
+  this->preroll_read_counter_ = this->preroll_total_ - want;
+  this->preroll_replay_active_ = true;
+  this->preroll_replay_started_ms_ = millis();
+  ESP_LOGI(TAG, "Pre-roll: replaying %u ms of audio recorded before the start",
+           (unsigned) (want * 1000 / this->sample_rate_));
+}
+
+void I2STDMAudioMicrophone::preroll_publish_(std::vector<uint8_t> &chunk) {
+  // Публикация из кольца: сначала реплей пре-ролла, затем накопленный живой звук,
+  // затем — обычный режим (по одному свежему чанку за цикл). Чанки собираются как
+  // TDM-фреймы (int16 в слоте 0, остальные слоты нулевые) — формат идентичен
+  // живому потоку: voice_assistant и micro_wake_word читают только канал 0.
+  size_t published_chunks = 0;
+  while (published_chunks < PREROLL_MAX_CHUNKS_PER_CYCLE) {
+    const size_t backlog = (size_t) (this->preroll_total_ - this->preroll_read_counter_);
+    if (backlog == 0)
+      break;
+    const size_t k = std::min(this->preroll_chunk_samples_, backlog);
+    // Если после этого чанка ещё остался запас — это реплей, а не свежий звук
+    this->preroll_replaying_.store(backlog > k);
+    chunk.resize(k * FRAME_SZ);
+    for (size_t i = 0; i < k; i++) {
+      memcpy(&chunk[i * FRAME_SZ], &this->preroll_buf_[(this->preroll_read_idx_ + i) % this->preroll_capacity_], 2);
+    }
+    this->data_callbacks_.call(chunk);
+    this->preroll_read_idx_ = (this->preroll_read_idx_ + k) % this->preroll_capacity_;
+    this->preroll_read_counter_ += k;
+    published_chunks++;
+
+    if (this->preroll_replay_active_ && (this->preroll_read_counter_ == this->preroll_total_)) {
+      this->preroll_replay_active_ = false;
+      ESP_LOGI(TAG, "Pre-roll replay sent in %u ms (%u chunks), live audio resumed",
+               (unsigned) (millis() - this->preroll_replay_started_ms_), (unsigned) published_chunks);
+    }
+  }
+  this->preroll_replaying_.store(false);
+}
+
 void I2STDMAudioMicrophone::mic_task(void *params) {
   I2STDMAudioMicrophone *mic = (I2STDMAudioMicrophone *) params;
   xEventGroupSetBits(mic->event_group_, MicrophoneEventGroupBits::TASK_STARTING);
@@ -222,8 +350,15 @@ void I2STDMAudioMicrophone::mic_task(void *params) {
     const size_t bytes_to_read = mic->audio_stream_info_.ms_to_bytes(READ_DURATION_MS);
     std::vector<uint8_t> samples;
     samples.reserve(bytes_to_read);
+    std::vector<uint8_t> preroll_chunk;
+    if (mic->preroll_buf_ != nullptr) {
+      preroll_chunk.resize(mic->preroll_chunk_samples_ * FRAME_SZ);
+    }
 
     xEventGroupSetBits(mic->event_group_, MicrophoneEventGroupBits::TASK_RUNNING);
+
+    // Взведённый пре-ролл (wake word) — отматываем чтение назад ДО первой публикации
+    mic->preroll_consume_arm_();
 
     const uint32_t CALIBRATION_FRAMES = 180;
     uint64_t cal_energy[4] = {0};
@@ -353,7 +488,18 @@ void I2STDMAudioMicrophone::mic_task(void *params) {
           mic->fix_dc_offset_(samples);
         }
 
-        mic->data_callbacks_.call(samples);
+        // === Пре-ролл ===
+        // Каждый обработанный чанк сначала пишется в кольцо (данные переживают
+        // остановку задачи драйвера между mww и voice_assistant), а публикуется
+        // из позиции чтения: обычно это только что записанный чанк, а после
+        // взведения — сначала записанный ранее пре-ролл, темпом до 8 чанков
+        // за цикл.
+        mic->preroll_append_(samples.data(), bytes_read);
+        if (mic->preroll_buf_ == nullptr) {
+          mic->data_callbacks_.call(samples);
+        } else {
+          mic->preroll_publish_(preroll_chunk);
+        }
       } else {
         vTaskDelay(pdMS_TO_TICKS(READ_DURATION_MS));
       }

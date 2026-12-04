@@ -12,6 +12,11 @@
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
 namespace esphome {
 namespace i2s_tdm_audio {
 
@@ -30,6 +35,20 @@ class I2STDMAudioMicrophone : public I2STDMAudioIn, public microphone::Microphon
   void set_debug(bool debug) { this->debug_ = debug; }
   void request_calibration() { this->needs_calibration_ = true; }
 
+  /// Пре-ролл: сколько миллисекунд аудио, записанного ДО активации, отправить
+  /// подписчикам при следующем старте микрофона. 0 = выключено.
+  /// Буфер пишется уже после всей обработки драйвера (калибровка усиления,
+  /// усреднение 4 микрофонов, DC-фильтр) и хранится в PSRAM.
+  void set_preroll(uint32_t preroll_ms) { this->preroll_ms_ = preroll_ms; }
+  /// Взвести пре-ролл: при СЛЕДУЮЩЕМ старте микрофона сначала будет отправлено
+  /// preroll_ms аудио, записанного до старта, а затем живой звук.
+  /// Вызывать из автоматизации on_wake_word_detected, ДО voice_assistant.start.
+  /// Если микрофон не стартует в течение ~1.5 с — взведение само отменяется.
+  void arm_preroll();
+  /// true, пока отправляется записанный ранее (реплицируемый) звук, а не живой.
+  /// Используется в on_data, чтобы не кормить дубликатами сборщик датасета wake-слова.
+  bool is_replaying_preroll() const { return this->preroll_replaying_.load(); }
+
  protected:
   bool start_driver_();
   void stop_driver_();
@@ -38,6 +57,12 @@ class I2STDMAudioMicrophone : public I2STDMAudioIn, public microphone::Microphon
   size_t read_(uint8_t *buf, size_t len, TickType_t ticks_to_wait);
 
   static void mic_task(void *params);
+
+  // === Пре-ролл: кольцевой буфер моно int16 (PSRAM) ===
+  void preroll_allocate_();
+  void preroll_append_(const uint8_t *data, size_t len);
+  void preroll_consume_arm_();
+  void preroll_publish_(std::vector<uint8_t> &chunk);
 
   SemaphoreHandle_t active_listeners_semaphore_{nullptr};
   EventGroupHandle_t event_group_{nullptr};
@@ -56,6 +81,21 @@ class I2STDMAudioMicrophone : public I2STDMAudioIn, public microphone::Microphon
   uint8_t best_mic_{0};
   uint32_t energy_counter_{0};
   uint64_t mic_energy_[4]{0};
+
+  // --- Пре-ролл ---
+  uint32_t preroll_ms_{0};
+  int16_t *preroll_buf_{nullptr};
+  size_t preroll_capacity_{0};       // ёмкость кольца в сэмплах (preroll + запас на догон)
+  size_t preroll_chunk_samples_{0};  // сэмплов в одном READ_DURATION_MS-чанке
+  size_t preroll_head_{0};           // физический индекс записи
+  uint64_t preroll_total_{0};        // всего записано сэмплов с загрузки (не сбрасывается при рестарте задачи)
+  size_t preroll_read_idx_{0};       // физический индекс чтения
+  uint64_t preroll_read_counter_{0}; // всего отправлено сэмплов подписчикам
+  std::atomic<bool> preroll_armed_{false};
+  std::atomic<uint32_t> preroll_armed_ms_{0};
+  std::atomic<bool> preroll_replaying_{false};
+  bool preroll_replay_active_{false};
+  uint32_t preroll_replay_started_ms_{0};
 };
 
 }  // namespace i2s_tdm_audio
