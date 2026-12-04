@@ -35,6 +35,19 @@ class I2STDMAudioMicrophone : public I2STDMAudioIn, public microphone::Microphon
   void set_debug(bool debug) { this->debug_ = debug; }
   void request_calibration() { this->needs_calibration_ = true; }
 
+  /// Коэффициент усиления потока, отправляемого подписчикам ВО ВРЕМЯ РАНА
+  /// (реплей пре-ролла + живой звук после него, т.е. ровно то, что ест HA:
+  /// SPEEX AGC -> silero VAD -> STT). 1.0 = без усиления.
+  /// Живой поток ВНЕ рана (его слушает micro_wake_word) не усиливается:
+  /// усиленный сигнал может сломать калибровку wake-модели.
+  /// Мотивировка: сырой поток после усреднения 4 микрофонов тихий (RMS ~40,
+  /// пики ~300): silero VAD в HA почти не видит в нём речь (ран висит до
+  /// before_command_timeout и STT получает длинный вход с «шумным хвостом»),
+  /// а GigaAM-rnnt на таком входе выдаёт пустой транскрипт. При gain ~8
+  /// (пики ~2400 из 32767, клиппинга нет) и VAD, и STT работают стабильно.
+  void set_run_gain(float gain) { this->run_gain_ = gain; }
+
+
   /// Пре-ролл: сколько миллисекунд аудио, записанного ДО активации, отправить
   /// подписчикам при следующем старте микрофона. 0 = выключено.
   /// Буфер пишется уже после всей обработки драйвера (калибровка усиления,
@@ -109,6 +122,13 @@ class I2STDMAudioMicrophone : public I2STDMAudioIn, public microphone::Microphon
   // Тишина (сэмплов), отправляемая перед реплеем: тракт HA (SPEEX AGC + VAD)
   // рассчитан на поток, начинающийся с тишины.
   size_t preroll_silence_left_{0};
+  // --- Усиление потока во время рана (для HA-контура) ---
+  float run_gain_{1.0f};
+  std::atomic<bool> run_gain_active_{false};
+  // Счётчик кольца на момент старта mic_task: отмотка реплея не уходит
+  // глубже, чем записано с последнего старта задачи (защита от хвостов
+  // прошлых ранов в кольце, когда задача стояла).
+  uint64_t preroll_total_at_task_start_{0};
 };
 
 }  // namespace i2s_tdm_audio

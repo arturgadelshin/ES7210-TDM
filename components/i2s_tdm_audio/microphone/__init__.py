@@ -19,6 +19,7 @@ CONF_CALIBRATION = "calibration"
 CONF_CORRECT_DC_OFFSET = "correct_dc_offset"
 CONF_DEBUG = "debug"
 CONF_PREROLL = "preroll"
+CONF_RUN_GAIN = "run_gain"
 
 I2STDMAudioMicrophone = i2s_tdm_audio_ns.class_(
     "I2STDMAudioMicrophone", I2STDMAudioIn, microphone.Microphone, cg.Component
@@ -58,6 +59,13 @@ CONFIG_SCHEMA = (
             # Взводится вызовом id(<mic>).arm_preroll() из автоматизации
             # on_wake_word_detected перед voice_assistant.start.
             cv.Optional(CONF_PREROLL, default="0ms"): cv.positive_time_period_milliseconds,
+            # Усиление (во сколько раз) потока, отправляемого подписчикам ВО
+            # ВРЕМЯ РАНА: реплей пре-ролла + живой звук после него (то, что ест
+            # HA: SPEEX AGC -> silero VAD -> STT). Сырой поток после усреднения
+            # 4 микрофонов тихий (RMS ~40), из-за чего VAD в HA почти не видит
+            # речь, а STT нестабилен. Живой поток ВНЕ рана (его слушает
+            # micro_wake_word) не усиливается. 1.0 (по умолчанию) = выключено.
+            cv.Optional(CONF_RUN_GAIN, default=1.0): cv.positive_float,
         })
     ).extend(cv.COMPONENT_SCHEMA)
 )
@@ -77,3 +85,4 @@ async def to_code(config):
     cg.add(var.set_correct_dc_offset(config[CONF_CORRECT_DC_OFFSET]))
     cg.add(var.set_debug(config[CONF_DEBUG]))
     cg.add(var.set_preroll(config[CONF_PREROLL]))
+    cg.add(var.set_run_gain(config[CONF_RUN_GAIN]))
