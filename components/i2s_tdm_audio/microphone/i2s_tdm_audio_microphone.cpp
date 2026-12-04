@@ -52,11 +52,9 @@ static const uint32_t PREROLL_SILENCE_PREFIX_MS = 500;
 // RMS 280-700 и VAD/STT читали всё), при этом пики даже с gain x20 (~6000)
 // далеки от софт-лимита ±24000.
 static const float PREROLL_AGC_TARGET_RMS = 600.0f;
-// Допуск АРУ на live-потоке (окно 256 мс, по усиленным данным): ниже/выше —
-// подстройка. В тишине (RMS < 20) коэффициент замораживается, чтобы АРУ не
-// «раздувала» фон в паузах (анти-pumping).
-static const float PREROLL_AGC_MIN_RMS = 250.0f;
-static const float PREROLL_AGC_MAX_RMS = 3200.0f;
+// Симметричная зона АРУ на live-потоке (окно 256 мс, по усиленным данным):
+// цель 600, рост при RMS < 0.7x цели, спад при RMS > 1.4x цели. В глубокой
+// тишине (RMS < 20) коэффициент замораживается, чтобы АРУ не «раздувала» фон.
 static const size_t PREROLL_AGC_WINDOW_SAMPLES = 4096;
 static const float PREROLL_AGC_MAX_GAIN = 20.0f;
 // Мягкий лимит сэмпла: запас до полной шкалы, чтобы SPEEX AGC в HA не
@@ -496,10 +494,17 @@ void I2STDMAudioMicrophone::preroll_publish_(std::vector<uint8_t> &chunk) {
       this->agc_samples_ += k;
       if (this->agc_samples_ >= PREROLL_AGC_WINDOW_SAMPLES) {  // 256 мс live
         const float rms = sqrtf(this->agc_energy_ / (float) this->agc_samples_);
-        if (rms > 20.0f && rms < PREROLL_AGC_MIN_RMS) {
-          this->agc_gain_ = std::min(this->agc_gain_ * 1.4f, PREROLL_AGC_MAX_GAIN);
-        } else if (rms > PREROLL_AGC_MAX_RMS) {
-          this->agc_gain_ = std::max(this->agc_gain_ / 1.4f, 1.0f);
+        // Симметричная зона вокруг цели 600: рост до 0.7x цели, спад от 1.4x
+        // цели. Прежний гистерезис [250..3200] был «мёртвой зоной»: тихая
+        // live-речь (RMS 210-300 после усиления) застревала без подстройки.
+        if (rms > 20.0f && rms < PREROLL_AGC_TARGET_RMS * 0.7f) {
+          const float ng = std::min(this->agc_gain_ * 1.4f, PREROLL_AGC_MAX_GAIN);
+          ESP_LOGI(TAG, "AGC window: rms=%.0f gain %.2f -> %.2f (up)", rms, this->agc_gain_, ng);
+          this->agc_gain_ = ng;
+        } else if (rms > PREROLL_AGC_TARGET_RMS * 1.4f) {
+          const float ng = std::max(this->agc_gain_ / 1.4f, 1.0f);
+          ESP_LOGI(TAG, "AGC window: rms=%.0f gain %.2f -> %.2f (down)", rms, this->agc_gain_, ng);
+          this->agc_gain_ = ng;
         }
         this->agc_energy_ = 0.0f;
         this->agc_samples_ = 0;
