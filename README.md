@@ -160,7 +160,7 @@ ESPHome voice_assistant и micro_wake_word строго моно (max_channels=1
 
 ### Требования
 - Docker-контейнер ESPHome 2026.10+ (каталог репо примонтирован как `/config`)
-- `secrets.yaml` рядом с yaml (в git не входит): ключи `ota_pass`, `fp_collector_url`
+- `secrets.yaml` рядом с yaml (в git не входит): ключи `ota_pass`, `fp_collector_host`
 - Устройство доступно по сети для OTA (порт 3232)
 
 ### Команды
@@ -187,7 +187,7 @@ docker exec esphome esphome logs /config/gg-voice-tdm-speed-stt.yaml
 ├── gg-voice-tdm-speed-stt.yaml          # Основной конфиг устройства (пре-ролл, АРУ, кольцо)
 ├── gg-voice-tdm.yaml                    # Базовый конфиг (предыдущая итерация)
 ├── gg-voice-tdm-test.yaml               # Тестовый конфиг
-├── mww_capture.h                        # Сбор wake-сэмплов на коллектор (SRV_IP/SRV_PORT внутри)
+├── mww_capture.h                        # Сбор wake-сэмплов на коллектор (адрес — из yaml/secrets)
 ├── components/
 │   ├── es7210_tdm/                      # ES7210 TDM (в сборке — git-тег preroll-6)
 │   ├── i2s_tdm_audio/                   # I2S TDM аудио (тот же тег)
@@ -232,6 +232,6 @@ docker exec esphome esphome logs /config/gg-voice-tdm-speed-stt.yaml
 
 ## gg-voice-tdm-speed-stt — актуальная конфигурация устройства
 
-Основной конфиг — `gg-voice-tdm-speed-stt.yaml`; сборка и прошивка — раздел «Сборка и прошивка» выше. Отличия от базового `gg-voice-tdm.yaml`: пре-ролл микрофона + АРУ (`preroll: 2000ms`, `run_gain_auto: true`), кольцо-индикация (шумомер-комета + бирюзовая пульсация ответа), `components/speaker_tap` (отвод PCM ответа), сбор wake-сэмплов на коллектор (`mww_capture.h`, адрес — `SRV_IP`/`SRV_PORT` внутри).
+Основной конфиг — `gg-voice-tdm-speed-stt.yaml`; сборка и прошивка — раздел «Сборка и прошивка» выше. Отличия от базового `gg-voice-tdm.yaml`: пре-ролл микрофона + АРУ (`preroll: 2000ms`, `run_gain_auto: true`), кольцо-индикация (шумомер-комета + бирюзовая пульсация ответа), `components/speaker_tap` (отвод PCM ответа), сбор wake-сэмплов на коллектор (`mww_capture.h`; адрес задаётся в yaml — `fp_collector_host` из `secrets.yaml`, порт — подстановка `fp_collector_port`).
 
 Пре-ролл согласован с Home Assistant: после коннекта к API прошивка дважды (5 с и 65 с) вызывает `assist_satellite.set_preroll_seconds`, VAD форка HA пропускает реплей пре-ролла — STT получает всё аудио вместе с wake-словом. Компоненты `es7210_tdm`/`i2s_tdm_audio` подтягиваются из этого же репозитория по тегу `preroll-6`.

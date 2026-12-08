@@ -5,7 +5,10 @@ substitutions:
   id_2: muliy_dom2_1_17_lh
   external_media_player_id: speaker_media_player_id
   ota_pass: !secret ota_pass
-  fp_collector_url: !secret fp_collector_url
+  # Адрес коллектора wake-сэмплов (mww_capture.h): хост — из secrets,
+  # в git не попадает; порт — не секрет.
+  fp_collector_host: !secret fp_collector_host
+  fp_collector_port: "8128"
   # === Преролл: связка прошивка <-> HA ===
   # preroll_ms — сколько мс аудио ДО wake-слова драйвер шлёт в HA
   #   (см. preroll у микрофона; "0" = преролл выключен, и HA работает
@@ -57,6 +60,11 @@ esphome:
   platformio_options:
     board_build.flash_mode: qio
   on_boot:
+    # Адрес коллектора wake-сэмплов задаём до старта micro_wake_word:
+    # приватный адрес подтягивается из secrets.yaml через подстановку.
+    - priority: 600
+      then:
+        - lambda: 'mwwcap::set_server("${fp_collector_host}", ${fp_collector_port});'
     - priority: -100
       then:
         - light.turn_on:

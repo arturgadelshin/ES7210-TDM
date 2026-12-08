@@ -1,22 +1,34 @@
 substitutions:
   name: "gg-voice-tdm"
   friendly_name: "gg-voice-tdm"
-  model_2: https://raw.githubusercontent.com/arturgadelshin/wakeword_miluy_dom_2/refs/heads/main/stream_state_internal_quant_1_17_lh.json    
+  model_2: https://raw.githubusercontent.com/arturgadelshin/wakeword_miluy_dom_2/refs/heads/main/stream_state_internal_quant_1_16_lh.json    
   id_2: muliy_dom2_1_17_lh
   external_media_player_id: speaker_media_player_id
+  ota_pass: !secret ota_pass
+  # Адрес коллектора wake-сэмплов (mww_capture.h): хост — из secrets,
+  # в git не попадает; порт — не секрет.
+  fp_collector_host: !secret fp_collector_host
+  fp_collector_port: "8128"
 
 external_components:
   - source:
-      type: local
-      path: components
+      type: git
+      url: https://github.com/arturgadelshin/ES7210-TDM
+      ref: master
     components: [es7210_tdm, i2s_tdm_audio]
 
 esphome:
   name: ${name}
   min_version: 2023.11.0
+  includes:
+    - mww_capture.h
   platformio_options:
     board_build.flash_mode: qio
   on_boot:
+    # Адрес коллектора wake-сэмплов задаём до старта micro_wake_word.
+    - priority: 600
+      then:
+        - lambda: 'mwwcap::set_server("${fp_collector_host}", ${fp_collector_port});'
     - priority: -100
       then:
         - light.turn_on:
@@ -46,6 +58,8 @@ esp32:
       CONFIG_ESP32S3_DEFAULT_CPU_FREQ_240: "y"
       CONFIG_ESP_TASK_WDT_TIMEOUT_S: "30"
       CONFIG_BT_BLE_DYNAMIC_ENV_MEMORY: "y"
+      CONFIG_SPIRAM_RODATA: "y"
+      CONFIG_SPIRAM_FETCH_INSTRUCTIONS: "y"
 
 psram:
   mode: octal
@@ -57,10 +71,15 @@ logger:
 
 api:
   reboot_timeout: 3min
+  actions:
+    - action: start_voice_assistant
+      then:
+        - voice_assistant.start:
 
 ota:
   - platform: esphome
-
+    password: ${ota_pass}
+ 
 debug:
   update_interval: 1s
 
@@ -96,6 +115,13 @@ ethernet:
   interrupt_pin: GPIO10
   reset_pin: GPIO9
   clock_speed: 14Mhz
+  # Optional manual IP
+  manual_ip:
+    static_ip: 192.168.0.112
+    gateway: 192.168.0.1
+    subnet: 255.255.255.0
+    dns1: 8.8.8.8
+    dns2: 1.1.1.1
 
 i2c:
   id: bus_i2c
@@ -125,9 +151,24 @@ microphone:
     i2s_din_pin: GPIO16
     sample_rate: 16000
     bits_per_sample: 32bit
-    calibration: false
     correct_dc_offset: false
     debug: true
+    on_data:
+      # Драйвер пишет усреднённые 4 микрофона в первые int16 каждого 16-байтового TDM-фрейма.
+      # capture ожидает 32-битный сэмпл и берёт его старшие 16 бит.
+      - lambda: |-
+          static std::vector<uint8_t> averaged_mono;
+          averaged_mono.clear();
+          averaged_mono.reserve(x.size() / 4);
+          for (size_t i = 0; i + 15 < x.size(); i += 16) {
+            averaged_mono.push_back(0);
+            averaged_mono.push_back(0);
+            averaged_mono.push_back(x[i]);
+            averaged_mono.push_back(x[i + 1]);
+          }
+          if (!averaged_mono.empty())
+            mwwcap::feed(averaged_mono.data(), averaged_mono.size());
+
 
 # === ES8311 speaker ===
 audio_dac:
@@ -170,7 +211,7 @@ esp32_ble_tracker:
         - lambda: |-
             std::string user_id = "";
             for (auto &mfg : x.get_manufacturer_datas()) {
-              if (mfg.uuid.to_string().find("FEFF") != std::string::npos) {
+              if (mfg.uuid.uuid16() == 0xFEFF) {
                 user_id = std::string(mfg.data.begin(), mfg.data.end());
                 break;
               }
@@ -232,7 +273,8 @@ speaker:
     channel: mono
     buffer_duration: 100ms
     audio_dac: es8311_dac
-
+    timeout: never 
+    
   - id: mixing_speaker
     platform: mixer
     output_speaker: external_speaker
@@ -288,11 +330,13 @@ micro_wake_word:
   stop_after_detection: true
   microphone:
     channels: 0
-    gain_factor: 1
+    gain_factor: 10
   models:
     - model: ${model_2}
       id: ${id_2}
+  vad:
   on_wake_word_detected:
+    - lambda: 'mwwcap::trigger();'
     - logger.log: "Wake word detected"
     - if:
         condition:
@@ -328,11 +372,12 @@ voice_assistant:
   id: voice_asst
   media_player: speaker_media_player_id
   microphone:
-    channels: 0
-    gain_factor: 5
+    - channels: 0
+      gain_factor: 5
   micro_wake_word: mww
-  noise_suppression_level: 1
-  volume_multiplier: 1.0
+  noise_suppression_level: 0
+  volume_multiplier: 13.0
+  auto_gain: 1dBFS
 
   on_listening:
     - light.turn_on:
@@ -365,6 +410,7 @@ voice_assistant:
     - micro_wake_word.start
     - script.execute: reset_led
 
+  
 script:
   - id: reset_led
     mode: restart
@@ -417,7 +463,7 @@ light:
     name: "${friendly_name} Light"
     pin: GPIO38
     num_leds: 24
-    rgb_order: GRB
+    channel_colors: GRB
     chipset: ws2812
     default_transition_length: 0s
     effects:

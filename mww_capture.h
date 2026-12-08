@@ -21,8 +21,17 @@ static const uint8_t QUEUE_SIZE = 4;
 static const uint8_t MAX_UPLOAD_ATTEMPTS = 3;
 static const uint16_t CAP_RATE = 16000;
 static const uint16_t CAP_CH = 1;
-static const char *SRV_IP = "192.168.0.121";
-static const uint16_t SRV_PORT = 8128;
+// Адрес коллектора задаётся из YAML (esphome.on_boot -> mwwcap::set_server):
+// приватный адрес живёт в secrets.yaml (fp_collector_host), в репо его нет.
+static char srv_ip[24] = {0};
+static uint16_t srv_port = 0;
+
+inline void set_server(const char *ip, uint16_t port) {
+  strncpy(srv_ip, ip, sizeof(srv_ip) - 1);
+  srv_ip[sizeof(srv_ip) - 1] = '\0';
+  srv_port = port;
+  ESP_LOGI("mwwcap", "collector set to %s:%u", srv_ip, (unsigned) srv_port);
+}
 
 static uint8_t *ring = nullptr;
 static uint8_t *wav_buffers[QUEUE_SIZE] = {};
@@ -62,8 +71,8 @@ static bool upload_body(uint8_t slot) {
   struct sockaddr_in addr;
   memset(&addr, 0, sizeof(addr));
   addr.sin_family = AF_INET;
-  addr.sin_port = htons(SRV_PORT);
-  addr.sin_addr.s_addr = inet_addr(SRV_IP);
+  addr.sin_port = htons(srv_port);
+  addr.sin_addr.s_addr = inet_addr(srv_ip);
   if (::connect(s, (struct sockaddr *) &addr, sizeof(addr)) != 0) {
     ESP_LOGE("mwwcap", "connect failed errno=%d", errno);
     ::shutdown(s, SHUT_RDWR);
@@ -74,7 +83,7 @@ static bool upload_body(uint8_t slot) {
   int hl = snprintf(hdr, sizeof(hdr),
                     "POST /fp HTTP/1.1\r\nHost: %s:%u\r\nContent-Type: audio/wav\r\n"
                     "Content-Length: %u\r\nConnection: close\r\n\r\n",
-                    SRV_IP, (unsigned) SRV_PORT, (unsigned) wav_len);
+                    srv_ip, (unsigned) srv_port, (unsigned) wav_len);
   bool ok = ::write(s, hdr, hl) == hl;
   const size_t CH = 8192;
   for (size_t off = 0; ok && off < wav_len; off += CH) {
@@ -181,6 +190,10 @@ static void assemble_wav(uint8_t slot) {
 }
 
 inline void trigger() {
+  if (srv_port == 0) {
+    ESP_LOGW("mwwcap", "collector address not set (mwwcap::set_server), capture skipped");
+    return;
+  }
   ensure_init();
   if (ring == nullptr || upload_queue == nullptr || free_queue == nullptr)
     return;
