@@ -6,3 +6,19 @@ __pycache__/
 .esphome/
 .vscode/
 *.pyc
+
+# Secrets and Device Builder state — never commit
+secrets.yaml
+secrets.yml
+.device-builder*
+.receiver_peers.json
+.offloader_pairings.json
+.DS_Store
+
+# Local-only configs of other devices (not part of this repo)
+ec4-test-board.yaml
+hh.yaml
+test-s3box.yaml
+partitions.csv
+components/cx_audio/
+components/cx_i2s/

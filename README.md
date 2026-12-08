@@ -238,3 +238,15 @@ VoiceAssistant/
 - [ ] Delay-and-sum beamforming (2-3 дня)
 - [ ] AEC (Acoustic Echo Cancellation) — wake word во время музыки
 - [ ] Полный beamforming с DOA (Direction of Arrival)
+
+## gg-voice-tdm-speed-stt — актуальная конфигурация устройства
+
+Основной конфиг устройства — `gg-voice-tdm-speed-stt.yaml` (сборка docker-контейнером ESPHome, `/config` = корень этого репо). Отличия от базового `gg-voice-tdm.yaml`: пре-ролл микрофона + АРУ, кольцо-индикация (шумомер/пульсация ответа), `components/speaker_tap` (прозрачный отвод PCM ответа), сбор wake-сэмплов на коллектор (`mww_capture.h`).
+
+Для сборки рядом с yaml нужен `secrets.yaml` (в git не входит):
+```yaml
+ota_pass: "..."
+fp_collector_url: "http://<ip>:8128/fp"
+```
+
+Компоненты `es7210_tdm`/`i2s_tdm_audio` подтягиваются из этого же репозитория по тегу `preroll-6` (см. `external_components` в yaml). Адрес коллектора wake-сэмплов захардкожен в `mww_capture.h` (`SRV_IP`/`SRV_PORT`).

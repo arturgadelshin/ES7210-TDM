@@ -1,0 +1,838 @@
+substitutions:
+  name: gg-voice-tdm-speed-stt
+  friendly_name: "gg-voice-tdm"
+  model_2: https://raw.githubusercontent.com/arturgadelshin/wakeword_miluy_dom_2/refs/heads/main/stream_state_internal_quant_1_16_lh.json
+  id_2: muliy_dom2_1_17_lh
+  external_media_player_id: speaker_media_player_id
+  ota_pass: !secret ota_pass
+  fp_collector_url: !secret fp_collector_url
+  # === Преролл: связка прошивка <-> HA ===
+  # preroll_ms — сколько мс аудио ДО wake-слова драйвер шлёт в HA
+  #   (см. preroll у микрофона; "0" = преролл выключен, и HA работает
+  #   как сток — VAD ничего не пропускает).
+  # preroll_skip_s — сколько секунд VAD в HA пропускает в начале рана
+  #   (преролл + ~0.2 с запаса; STT получает всё аудио целиком).
+  #   Значение сообщается HA автоматически при подключении устройства
+  #   (api.on_client_connected). Требует форк HA (arturgadelshin/core):
+  #   на стоковом HA вызов просто упадёт в on_error — ничего не ломается.
+  preroll_ms: "2000"
+  preroll_skip_s: "2.2"
+  # Спутник этого устройства в HA (кому сообщать преролл)
+  ha_satellite: "assist_satellite.gg_voice_tdm_none"
+  # Диапазон чувствительности эквалайзера в dBFS (подстрой по логу "mic RMS=")
+  eq_db_min: "-60"   # ниже — тишина (слабое свечение)
+  eq_db_max: "-25"   # громкая речь вплотную — полная яркость
+  # Цвет кометы ожидания (dBFS): тише idle_db_min — оранжевая, ровно
+  # посередине диапазона — зелёная, громче idle_db_max — красная.
+  # Подстрой по логу "mic RMS=" (RMS 21 = -64 dBFS, RMS 58 = -55, RMS 184 = -45)
+  idle_db_min: "-64"   # тишина -> оранжевая комета
+  idle_db_max: "-45"   # шум/речь рядом -> красная комета
+  # Пульсация ответа (announce): диапазон dBFS PCM проигрываемого аудио
+  # (подстрой по логу "announce RMS=" от speaker_tap)
+  ann_db_min: "-32"   # тише — слабая пульсация
+  ann_db_max: "-14"   # громче — полная амплитуда волны
+
+external_components:
+  # Локальные компоненты (speaker_tap — прозрачный отвод PCM ответа для
+  # пульсации кольца; правки подхватываются сразу, кэша нет).
+  - source:
+      type: local
+      path: components
+    components: [speaker_tap]
+  - source:
+      type: git
+      url: https://github.com/arturgadelshin/ES7210-TDM
+      # Тег с патчем пре-ролла (ветка preroll). Тег вместо ветки = ESPHome
+      # гарантированно скачает именно этот код (новый ref = новый кэш,
+      # никаких refresh не нужно). Следующий фикс = новый тег (preroll-4
+      # и т.д.) + смена этой строки. После вливания в master - ref: master.
+      ref: preroll-6
+    components: [es7210_tdm, i2s_tdm_audio]
+
+esphome:
+  name: ${name}
+  min_version: 2023.11.0
+  includes:
+    - mww_capture.h
+  platformio_options:
+    board_build.flash_mode: qio
+  on_boot:
+    - priority: -100
+      then:
+        - light.turn_on:
+            id: led_ring
+            effect: power
+        - delay: 1s
+        - light.turn_on:
+            id: led_ring
+            effect: Working
+            red: 0%
+            blue: 100%
+            green: 0%
+        - wait_until:
+            condition:
+              api.connected:
+        - delay: 1.5s
+        - micro_wake_word.start:
+        - script.execute: reset_led
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+    version: recommended
+    sdkconfig_options:
+      CONFIG_ESP32S3_DEFAULT_CPU_FREQ_240: "y"
+      CONFIG_ESP_TASK_WDT_TIMEOUT_S: "30"
+      CONFIG_BT_BLE_DYNAMIC_ENV_MEMORY: "y"
+      CONFIG_SPIRAM_RODATA: "y"
+      CONFIG_SPIRAM_FETCH_INSTRUCTIONS: "y"
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+  level: DEBUG
+  baud_rate: 115200
+
+api:
+  reboot_timeout: 3min
+  actions:
+    - action: start_voice_assistant
+      then:
+        - voice_assistant.start:
+  # Преролл -> HA: при подключении сообщаем, сколько секунд пре-ролла
+  # устройство шлёт перед командой. VAD в HA пропускает их (STT получает
+  # всё аудио целиком). Сервис set_preroll_seconds есть только в форке HA;
+  # на стоковом HA вызов уйдёт в on_error (просто запись в лог) — ничего
+  # не ломается, HA работает как обычный спутник без преролла.
+  on_client_connected:
+    # Первый вызов — быстро (5с): для случая, когда HA уже полностью работает
+    # (например, перезагрузка самого устройства по OTA).
+    - delay: 5s   # даём HA подняться (assist_satellite регистрирует сервис)
+    - homeassistant.action:
+        action: assist_satellite.set_preroll_seconds
+        data:
+          entity_id: ${ha_satellite}
+          value: "${preroll_skip_s}"
+        on_error:
+          - logger.log: "set_preroll_seconds: сервис недоступен (HA не готов или стоковый)"
+    # Второй вызов — безусловно через 65с: страхует гонку старта HA, когда
+    # первый уходит раньше, чем HA зарегистрировал сервис/энтити. Вызов
+    # fire-and-forget — ошибка HA до устройства НЕ доходит, on_error не
+    # сработает, поэтому повтор нужен именно безусловный. Значение то же,
+    # вызов идемпотентен.
+    - delay: 60s
+    - homeassistant.action:
+        action: assist_satellite.set_preroll_seconds
+        data:
+          entity_id: ${ha_satellite}
+          value: "${preroll_skip_s}"
+
+ota:
+  - platform: esphome
+    password: ${ota_pass}
+
+debug:
+  update_interval: 1s
+
+sensor:
+  - platform: debug
+    free:
+      name: "Free Heap"
+    loop_time:
+      name: "Loop Time"
+    block:
+      name: "Largest Free Block"
+    psram:
+      name: "Free PSRAM"
+  - platform: uptime
+    name: "Uptime"
+    update_interval: 60s
+
+text_sensor:
+  - platform: ethernet_info
+    ip_address:
+      name: "$ IP Address"
+  - platform: template
+    name: "BLE Devices"
+    id: ble_devices
+    icon: "mdi:bluetooth"
+
+ethernet:
+  type: W5500
+  clk_pin: GPIO13
+  mosi_pin: GPIO11
+  miso_pin: GPIO12
+  cs_pin: GPIO14
+  interrupt_pin: GPIO10
+  reset_pin: GPIO9
+  clock_speed: 14Mhz
+  # Optional manual IP
+  manual_ip:
+    static_ip: 192.168.0.112
+    gateway: 192.168.0.1
+    subnet: 255.255.255.0
+    dns1: 8.8.8.8
+    dns2: 1.1.1.1
+
+i2c:
+  id: bus_i2c
+  sda: GPIO8
+  scl: GPIO18
+  scan: true
+  frequency: 100kHz
+
+# === TDM ES7210 - 4 channel microphone ===
+es7210_tdm:
+  id: es7210_adc
+  i2c_id: bus_i2c
+  bits_per_sample: 32bit
+  sample_rate: 16000
+  mic_gain: "24db"
+
+i2s_tdm_audio:
+  - id: tdm_mic_bus
+    i2s_lrclk_pin: GPIO45
+    i2s_bclk_pin: GPIO17
+    i2s_mclk_pin: GPIO2
+
+microphone:
+  - platform: i2s_tdm_audio
+    id: tdm_mic
+    i2s_tdm_audio_id: tdm_mic_bus
+    i2s_din_pin: GPIO16
+    sample_rate: 16000
+    bits_per_sample: 32bit
+    correct_dc_offset: false
+    debug: true
+    # === Пре-ролл (патч драйвера ES7210-TDM) ===
+    # Кольцевой буфер в PSRAM постоянно записывает звук. При взводе
+    # id(tdm_mic).arm_preroll() (см. on_wake_word_detected у mww) следующий
+    # старт микрофона сначала отправит подписчикам эти 2 секунды ДО активации,
+    # а затем живой звук — HA получит фразу целиком, включая wake-слово.
+    # 0 = преролл выключен; HA при подключении автоматически сообщается
+    # величина (api.on_client_connected -> assist_satellite.set_preroll_seconds),
+    # и VAD пропускает пре-ролл (в STT аудио уходит целиком).
+    preroll: ${preroll_ms}ms
+    # АРУ потока ВО ВРЕМЯ РАНА (реплей пре-ролла + живой звук после него —
+    # то, что ест HA: SPEEX AGC -> silero VAD -> GigaAM). Сырой поток после
+    # усреднения 4 микрофонов тихий (RMS ~40): VAD в HA почти не видит речь
+    # (ран виснет до before_command_timeout), а STT на длинном входе с
+    # «шумным хвостом» выдаёт пустой транскрипт. Устройство само держит
+    # уровень: стартовый коэффициент по RMS реплея (цель ~600 из 32768,
+    # предел x20, мягкий лимит ±24000) + подстройка по live-потоку.
+    # Поток ВНЕ рана (его слушает micro_wake_word) не усиливается.
+    run_gain_auto: true
+    on_data:
+      # Драйвер пишет усреднённые 4 микрофона в первые int16 каждого 16-байтового TDM-фрейма.
+      # capture ожидает 32-битный сэмпл и берёт его старшие 16 бит.
+      - lambda: |-
+          static std::vector<uint8_t> averaged_mono;
+          averaged_mono.clear();
+          averaged_mono.reserve(x.size() / 4);
+          float sum_sq = 0.0f;
+          size_t n_samples = 0;
+          for (size_t i = 0; i + 15 < x.size(); i += 16) {
+            averaged_mono.push_back(0);
+            averaged_mono.push_back(0);
+            averaged_mono.push_back(x[i]);
+            averaged_mono.push_back(x[i + 1]);
+            // Уровень для эквалайзера: усреднённый сэмпл как int16 (little-endian)
+            int16_t s = (int16_t) ((uint16_t) x[i] | ((uint16_t) x[i + 1] << 8));
+            sum_sq += (float) s * (float) s;
+            n_samples++;
+          }
+          // Не кормим сборщик датасета реплеем пре-ролла — wake-слово в нём
+          // уже было записано вживую до детекта (иначе словит дубликат).
+          if (!averaged_mono.empty() && !id(tdm_mic).is_replaying_preroll())
+            mwwcap::feed(averaged_mono.data(), averaged_mono.size());
+          if (n_samples > 0) {
+            id(g_audio_level) = sqrtf(sum_sq / n_samples);
+            // Раз в секунду печатаем уровень — для подстройки порогов eq_db_*
+            static uint32_t last_log_ms = 0;
+            if (millis() - last_log_ms >= 1000) {
+              last_log_ms = millis();
+              ESP_LOGD("vu", "mic RMS=%.0f dBFS=%.1f",
+                       id(g_audio_level),
+                       20.0f * log10f(id(g_audio_level) / 32768.0f + 0.000001f));
+            }
+          }
+
+
+# === ES8311 speaker ===
+audio_dac:
+  - platform: es8311
+    id: es8311_dac
+    use_mclk: true
+    address: 0x18
+    bits_per_sample: 16bit
+    sample_rate: 48000
+    i2c_id: bus_i2c
+
+i2s_audio:
+  - id: codec
+    i2s_lrclk_pin: GPIO41
+    i2s_bclk_pin: GPIO40
+    i2s_mclk_pin: GPIO42
+
+# === BLE PRESENCE SCANNER ===
+globals:
+  - id: g_rssi_map
+    type: std::map<std::string, int>
+    restore_value: no
+  - id: g_seen_map
+    type: std::map<std::string, uint32_t>
+    restore_value: no
+  - id: g_last_json
+    type: std::string
+    restore_value: no
+    initial_value: '"[]"'
+  # Текущий уровень звука с микрофона (RMS), для эквалайзера
+  - id: g_audio_level
+    type: float
+    restore_value: no
+    initial_value: '0.0'
+
+esp32_ble_tracker:
+  scan_parameters:
+    continuous: true
+    duration: 5s
+    interval: 50ms
+    window: 50ms
+    active: false
+  on_ble_advertise:
+    - then:
+        - lambda: |-
+            std::string user_id = "";
+            for (auto &mfg : x.get_manufacturer_datas()) {
+              if (mfg.uuid.uuid16() == 0xFEFF) {
+                user_id = std::string(mfg.data.begin(), mfg.data.end());
+                break;
+              }
+            }
+            if (user_id.empty()) return;
+            int rssi = x.get_rssi();
+            bool is_new = !id(g_seen_map).count(user_id);
+            float alpha = 0.7;
+            int prev = id(g_rssi_map).count(user_id) ? id(g_rssi_map)[user_id] : rssi;
+            id(g_rssi_map)[user_id] = (int)(alpha * rssi + (1.0 - alpha) * prev);
+            id(g_seen_map)[user_id] = millis();
+            if (is_new) {
+              std::string json = "[";
+              bool first = true;
+              for (auto &kv : id(g_seen_map)) {
+                if (!first) json += ",";
+                json += "{\"id\":\"" + kv.first + "\",\"rssi\":" + to_string(id(g_rssi_map)[kv.first]) + "}";
+                first = false;
+              }
+              json += "]";
+              id(g_last_json) = json;
+              id(ble_devices).publish_state(json);
+            }
+
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          uint32_t now = millis();
+          for (auto it = id(g_seen_map).begin(); it != id(g_seen_map).end();) {
+            if (now - it->second >= 2000) {
+              id(g_rssi_map).erase(it->first);
+              it = id(g_seen_map).erase(it);
+            } else {
+              ++it;
+            }
+          }
+          std::string json = "[";
+          bool first = true;
+          for (auto &kv : id(g_seen_map)) {
+            if (!first) json += ",";
+            json += "{\"id\":\"" + kv.first + "\",\"rssi\":" + to_string(id(g_rssi_map)[kv.first]) + "}";
+            first = false;
+          }
+          json += "]";
+          if (json != id(g_last_json)) {
+            id(g_last_json) = json;
+            id(ble_devices).publish_state(json);
+          }
+
+speaker:
+  - platform: i2s_audio
+    id: external_speaker
+    dac_type: external
+    i2s_audio_id: codec
+    i2s_dout_pin: GPIO39
+    sample_rate: 48000
+    bits_per_sample: 16bit
+    channel: mono
+    buffer_duration: 100ms
+    audio_dac: es8311_dac
+    timeout: never
+
+  - id: mixing_speaker
+    platform: mixer
+    output_speaker: external_speaker
+    source_speakers:
+      - id: announcement_mixing_input
+      - id: media_mixing_input
+
+  - platform: resampler
+    id: announcement_resampling_speaker
+    # PCM ответа идёт через tap: он считает RMS для кольца и пробрасывает
+    # данные дальше в микшер (см. components/speaker_tap).
+    output_speaker: ann_tap
+    sample_rate: 48000
+
+  # Прозрачный отвод PCM ответа (announce/TTS): уровень доступен эффекту
+  # "Announce" через id(ann_tap).get_level(). Формат = выход resampler'а.
+  - platform: speaker_tap
+    id: ann_tap
+    output_speaker: announcement_mixing_input
+    bits_per_sample: 16
+    num_channels: 2
+    sample_rate: 48000
+
+  - platform: resampler
+    id: media_resampling_speaker
+    output_speaker: media_mixing_input
+    sample_rate: 48000
+
+media_player:
+  - platform: speaker
+    name: "Speaker Media Player"
+    id: speaker_media_player_id
+    internal: False
+    volume_increment: 0.05
+    volume_min: 0.4
+    volume_max: 0.85
+    buffer_size: 100000
+    task_stack_in_psram: true
+
+    announcement_pipeline:
+      speaker: announcement_resampling_speaker
+      num_channels: 2
+      format: MP3
+      sample_rate: 48000
+
+    media_pipeline:
+      speaker: media_resampling_speaker
+      num_channels: 2
+      format: MP3
+      sample_rate: 48000
+
+    files:
+      - id: wake_sound_file
+        file: https://github.com/arturgadelshin/sound_ai_home/raw/main/sounds/awake_2.mp3
+      - id: error_sound_file
+        file: https://github.com/arturgadelshin/sound_ai_home/raw/main/sounds/error_3.mp3
+
+    on_announcement:
+      # Ассистент отвечает: кольцо пульсирует в такт аудио (PCM из tap)
+      - light.turn_on:
+          id: led_ring
+          brightness: 100%
+          effect: "Announce"
+    on_idle:
+      - micro_wake_word.start:
+      - script.execute: reset_led
+
+# === MICRO WAKE WORD ===
+micro_wake_word:
+  id: mww
+  stop_after_detection: true
+  microphone:
+    channels: 0
+    gain_factor: 10
+  models:
+    - model: ${model_2}
+      id: ${id_2}
+  vad:
+  on_wake_word_detected:
+    - lambda: 'mwwcap::trigger();'
+    - logger.log: "Wake word detected"
+    - if:
+        condition:
+          or:
+            - voice_assistant.is_running:
+            - media_player.is_announcing:
+        then:
+          - logger.log: "Ignoring wake word - busy"
+        else:
+          - logger.log: "Starting voice assistant"
+          # Сразу включаем эквалайзер — не ждём on_listening от HA
+          - light.turn_on:
+              id: led_ring
+              brightness: 100%
+              effect: "Equalizer"
+          - if:
+              condition:
+                media_player.is_announcing:
+                  id: ${external_media_player_id}
+              then:
+                - media_player.stop:
+                    announcement: true
+                    id: ${external_media_player_id}
+              else:
+                # Взводим пре-ролл ДО старта VA: когда VA поднимет микрофон,
+                # драйвер сначала отправит аудио, записанное до wake-слова
+                # (см. preroll у микрофона), затем живой поток.
+                - lambda: 'id(tdm_mic).arm_preroll();'
+                - voice_assistant.start:
+                    wake_word: !lambda return wake_word;
+
+# === VOICE ASSISTANT ===
+voice_assistant:
+  id: voice_asst
+  media_player: speaker_media_player_id
+  microphone:
+    - channels: 0
+      # ВА-постпроцессинг отключён: уровень потока во время рана держит
+      # АРУ драйвера микрофона (run_gain_auto, цель RMS ~600 из 32768).
+      # Прежние компенсаторы тихого сырья (gain_factor 5, volume_multiplier
+      # 13.0, SPEEX auto_gain 1dBFS) перегружали тракт и портили речь,
+      # когда вход стал громким: SPEEX целился в ~полную шкалу -> клиппинг,
+      # искажённый сигнал не виден VAD и не читается STT.
+      gain_factor: 1
+  micro_wake_word: mww
+  noise_suppression_level: 0
+  volume_multiplier: 1.0
+  # === Пре-ролл: склейка аудио ДО и ПОСЛЕ wake-фразы ===
+  # Требуется ESPHome 2026.12+ (в 2026.11.2 ещё нет) и свежий Home Assistant.
+  # Пока прошиваетесь на 2026.11.x — оставьте закомментированным.
+  # wake_word_audio:
+  #   buffer_duration: 2000ms   # сколько секунд ДО активации приклеить (100мс..5с)
+  #   timeout: 2s               # сколько ждать вердикт wake-слова от HA
+
+  on_listening:
+    - light.turn_on:
+        id: led_ring
+        brightness: 100%
+        effect: "Equalizer"
+
+  on_end:
+    - micro_wake_word.stop
+    - delay: 200ms
+    - micro_wake_word.start
+    - script.execute: reset_led
+
+  on_error:
+    - light.turn_on:
+        id: led_ring
+        blue: 0%
+        red: 100%
+        green: 0%
+        brightness: 80%
+        effect: none
+    - media_player.speaker.play_on_device_media_file:
+        media_file: error_sound_file
+        announcement: true
+    - micro_wake_word.stop
+    - delay: 200ms
+    - micro_wake_word.start
+    - script.execute: reset_led
+
+
+script:
+  - id: reset_led
+    mode: restart
+    then:
+      # Задержка больше времени запуска announcement-pipeline: state
+      # ANNOUNCING успевает подняться, и guard ниже не даёт комете
+      # перебить эффект "Announce" (on_end VA срабатывает ещё ДО старта
+      # воспроизведения ответа). После ответа on_idle сам вернёт Idle.
+      - delay: 250ms
+      - if:
+          condition:
+            media_player.is_announcing:
+              id: ${external_media_player_id}
+          then:
+            - logger.log: "reset_led: идёт ответ, кольцо оставляем Announce"
+          else:
+            - if:
+                condition:
+                  switch.is_on: night_mode
+                then:
+                  - light.turn_on:
+                      id: led_ring
+                      effect: "Idle"
+                      brightness: 30%
+                else:
+                  - light.turn_on:
+                      id: led_ring
+                      effect: "Idle"
+                      brightness: 80%
+
+# === SWITCHES ===
+switch:
+  - platform: template
+    name: Night Mode Switch
+    id: night_mode
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    entity_category: config
+    on_turn_on:
+      - script.execute: reset_led
+    on_turn_off:
+      - script.execute: reset_led
+
+  - platform: gpio
+    pin: GPIO15
+    inverted: False
+    restore_mode: RESTORE_DEFAULT_OFF
+    name: "Relay Lift"
+    id: relay_status
+
+# === LIGHT ===
+light:
+  - platform: esp32_rmt_led_strip
+    id: led_ring
+    name: "${friendly_name} Light"
+    pin: GPIO38
+    num_leds: 24
+    channel_colors: GRB
+    chipset: ws2812
+    default_transition_length: 0s
+    effects:
+      - addressable_lambda:
+          name: "Police"
+          update_interval: 100ms
+          lambda: |-
+            static int offset = 0;
+            offset = (offset + 1) % it.size();
+            int half = it.size() / 2;
+            for (int i = 0; i < it.size(); i++) {
+              int pos = (i + offset) % it.size();
+              if (pos < half) {
+                it[i] = Color(255, 0, 0);
+              } else {
+                it[i] = Color(0, 0, 255);
+              }
+            }
+      - pulse:
+          name: "Pulse"
+          transition_length: 0.5s
+          update_interval: 0.5s
+      - addressable_twinkle:
+          name: "Working"
+          twinkle_probability: 80%
+          progress_interval: 50ms
+      # === Анимация ожидания: комета, цвет = уровень окружающего шума ===
+      #     Тихо -> оранжевая, средний шум -> зелёная, громко -> красная
+      #     (пропорционально, с плавным сглаживанием ~1с, чтобы цвет «плыл», а не мигал).
+      #     Диапазон настраивается substitutions idle_db_min/idle_db_max.
+      - addressable_lambda:
+          name: "Idle"
+          update_interval: 40ms
+          lambda: |-
+            const int n = it.size();
+            static float head = 0.0f;     // позиция "головы" кометы
+            head += 0.35f;                // скорость движения по кольцу
+            if (head >= n) head -= n;
+            // --- Уровень окружающего шума (микрофон живой, пока mww слушает) ---
+            float rms = id(tdm_mic).is_running() ? id(g_audio_level) : 0.0f;
+            float db = 20.0f * log10f(rms / 32768.0f + 0.000001f);
+            float norm = (db - (${idle_db_min})) / ((${idle_db_max}) - (${idle_db_min}));
+            norm = std::min(std::max(norm, 0.0f), 1.0f);
+            // Медленное сглаживание: цвет меняется плавно, не на каждом чанке
+            static float sm = 0.0f;
+            sm = sm * 0.96f + norm * 0.04f;
+            // Цвет: оранжевый (тишина, sm=0) -> зелёный (sm=0.5) -> красный (шум, sm=1)
+            float r, g, b;
+            if (sm < 0.5f) {
+              float t = sm * 2.0f;             // фаза 1: оранжевый -> зелёный
+              r = 1.0f - t;                    // 1.0 -> 0.0
+              g = 0.5f + 0.5f * t;             // 0.5 -> 1.0
+              b = 0.0f;
+            } else {
+              float t = (sm - 0.5f) * 2.0f;    // фаза 2: зелёный -> красный
+              r = t;                           // 0.0 -> 1.0
+              g = 1.0f - t;                    // 1.0 -> 0.0
+              b = 0.0f;
+            }
+            const int tail = 10;          // длина хвоста (LED)
+            int h = (int) head;
+            for (int i = 0; i < n; i++) {
+              int d = h - i;              // расстояние позади головы
+              if (d < 0) d += n;
+              float f = 1.0f - (float) d / tail;
+              if (f <= 0.0f) {
+                it[i] = Color(0, 0, 0);
+              } else {
+                f = f * f;                // плавное затухание хвоста
+                it[i] = Color((int) (r * 255.0f * f), (int) (g * 255.0f * f), (int) (b * 255.0f * f));
+              }
+            }
+      # === Ассистент отвечает: кольцо дышит в такт аудио (PCM-тап) ===
+      #     Рисунок как у "Equalizer" при прослушивании: всё кольцо
+      #     светится целиком, меняются только яркость (и оттенок).
+      #     Уровень — из PCM проигрываемого ответа (id(ann_tap)),
+      #     гамма бирюзовая: в тишине глубокий циан, на пиках —
+      #     светлеет к белёсому. Диапазон: ann_db_min/ann_db_max.
+      - addressable_lambda:
+          name: "Announce"
+          update_interval: 40ms
+          lambda: |-
+            const int n = it.size();
+            // Уровень PCM ответа из тапа (только пока данные свежие)
+            float rms = id(ann_tap).is_active() ? id(ann_tap).get_level() : 0.0f;
+            float db = 20.0f * log10f(rms / 32768.0f + 0.000001f);
+            float norm = (db - (${ann_db_min})) / ((${ann_db_max}) - (${ann_db_min}));
+            norm = std::min(std::max(norm, 0.0f), 1.0f);
+            // Сглаживание как у Equalizer: атака быстрая, спад ~250 мс
+            static float sm = 0.0f;
+            if (norm > sm)
+              sm = sm * 0.3f + norm * 0.7f;
+            else
+              sm = sm * 0.85f + norm * 0.15f;
+            // Корень усиливает реакцию на тихую речь
+            float lvl = sqrtf(sm);
+            // Яркость: в паузах слабое свечение, при речи — растёт
+            float bright = 0.08f + 0.92f * lvl;
+            // Бирюзовая гамма: глубокий циан -> белёсый на пиках
+            float r = 0.12f + 0.75f * lvl;
+            float g = 0.67f + 0.25f * lvl;
+            float b = 1.0f;
+            Color c = Color((int) (r * 255.0f * bright), (int) (g * 255.0f * bright), (int) (b * 255.0f * bright));
+            // Кольцо светится целиком, дышит яркостью в такт речи
+            for (int i = 0; i < n; i++) {
+              it[i] = c;
+            }
+      # === Эквалайзер при прослушивании: всё кольцо светится целиком,
+      #     яркость дышит вместе со звуком ===
+      - addressable_lambda:
+          name: "Equalizer"
+          update_interval: 40ms
+          lambda: |-
+            const int n = it.size();
+            // Уровень берём только пока микрофон реально читается
+            float rms = id(tdm_mic).is_running() ? id(g_audio_level) : 0.0f;
+            float db = 20.0f * log10f(rms / 32768.0f + 0.000001f);
+            float norm = (db - (${eq_db_min})) / ((${eq_db_max}) - (${eq_db_min}));
+            norm = std::min(std::max(norm, 0.0f), 1.0f);
+            // Сглаживание: атака быстрая (синхронно звуку), спад ~250 мс
+            static float sm = 0.0f;
+            if (norm > sm)
+              sm = sm * 0.3f + norm * 0.7f;
+            else
+              sm = sm * 0.85f + norm * 0.15f;
+            // Корень усиливает реакцию на тихую речь
+            float lvl = sqrtf(sm);
+            // Яркость: в тишине слабое свечение, при звуке — растёт
+            float bright = 0.08f + 0.92f * lvl;
+            // Цвет: синий (тихо) -> зелёный (норма) -> жёлтый (громко)
+            float r = 0.0f, g = 0.0f, b = 0.0f;
+            if (lvl < 0.5f) {
+              float t = lvl * 2.0f;
+              g = t;
+              b = 1.0f - t;
+            } else {
+              float t = (lvl - 0.5f) * 2.0f;
+              r = t;
+              g = 1.0f - 0.15f * t;
+            }
+            Color c = Color((int) (r * 255.0f * bright), (int) (g * 255.0f * bright), (int) (b * 255.0f * bright));
+            // Кольцо светится целиком, меняются только яркость и цвет
+            for (int i = 0; i < n; i++) {
+              it[i] = c;
+            }
+      - addressable_color_wipe:
+          name: "Power"
+          colors:
+            - red: 100%
+              green: 0%
+              blue: 0%
+              num_leds: 12
+          add_led_interval: 50ms
+          reverse: false
+
+# === SELECT ===
+select:
+  - platform: template
+    name: "Sensitivity Muliy_dom_2"
+    optimistic: true
+    initial_option: 0.70 sensitive
+    restore_value: true
+    entity_category: config
+    options:
+      - 0.01 sensitive
+      - 0.02 sensitive
+      - 0.03 sensitive
+      - 0.04 sensitive
+      - 0.05 sensitive
+      - 0.10 sensitive
+      - 0.20 sensitive
+      - 0.30 sensitive
+      - 0.40 sensitive
+      - 0.50 sensitive
+      - 0.55 sensitive
+      - 0.60 sensitive
+      - 0.65 sensitive
+      - 0.70 sensitive
+      - 0.75 sensitive
+      - 0.80 sensitive
+      - 0.85 sensitive
+      - 0.90 sensitive
+      - 0.95 sensitive
+      - 0.98 sensitive
+    on_value:
+      lambda: |-
+        if (x == "0.01 sensitive") {
+          id(muliy_dom2_1_17_lh).set_probability_cutoff(3);
+        } else if (x == "0.02 sensitive") {
+          id(muliy_dom2_1_17_lh).set_probability_cutoff(6);
+        } else if (x == "0.03 sensitive") {
+          id(muliy_dom2_1_17_lh).set_probability_cutoff(9);
+        } else if (x == "0.04 sensitive") {
+          id(muliy_dom2_1_17_lh).set_probability_cutoff(11);
+        } else if (x == "0.05 sensitive") {
+          id(muliy_dom2_1_17_lh).set_probability_cutoff(13);
+        } else if (x == "0.10 sensitive") {
+          id(muliy_dom2_1_17_lh).set_probability_cutoff(26);
+        } else if (x == "0.20 sensitive") {
+          id(muliy_dom2_1_17_lh).set_probability_cutoff(51);
+        } else if (x == "0.30 sensitive") {
+          id(muliy_dom2_1_17_lh).set_probability_cutoff(76);
+        } else if (x == "0.40 sensitive") {
+          id(muliy_dom2_1_17_lh).set_probability_cutoff(102);
+        } else if (x == "0.50 sensitive") {
+          id(muliy_dom2_1_17_lh).set_probability_cutoff(128);
+        } else if (x == "0.55 sensitive") {
+          id(muliy_dom2_1_17_lh).set_probability_cutoff(140);
+        } else if (x == "0.60 sensitive") {
+          id(muliy_dom2_1_17_lh).set_probability_cutoff(153);
+        } else if (x == "0.65 sensitive") {
+          id(muliy_dom2_1_17_lh).set_probability_cutoff(166);
+        } else if (x == "0.70 sensitive") {
+          id(muliy_dom2_1_17_lh).set_probability_cutoff(179);
+        } else if (x == "0.75 sensitive") {
+          id(muliy_dom2_1_17_lh).set_probability_cutoff(191);
+        } else if (x == "0.80 sensitive") {
+          id(muliy_dom2_1_17_lh).set_probability_cutoff(204);
+        } else if (x == "0.85 sensitive") {
+          id(muliy_dom2_1_17_lh).set_probability_cutoff(217);
+        } else if (x == "0.90 sensitive") {
+          id(muliy_dom2_1_17_lh).set_probability_cutoff(230);
+        } else if (x == "0.95 sensitive") {
+          id(muliy_dom2_1_17_lh).set_probability_cutoff(242);
+        } else if (x == "0.98 sensitive") {
+          id(muliy_dom2_1_17_lh).set_probability_cutoff(250);
+        }
+
+button:
+  - platform: restart
+    name: "Restart module"
+
+  - platform: template
+    name: "Calibrate Mics"
+    icon: "mdi:microphone-settings"
+    on_press:
+      - lambda: |-
+          if (id(tdm_mic).is_running()) {
+            id(tdm_mic).request_calibration();
+            ESP_LOGI("main", "Mic calibration requested — keep silence for 3 seconds");
+          } else {
+            ESP_LOGW("main", "Mic is not running, calibration skipped");
+          }
