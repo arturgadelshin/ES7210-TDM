@@ -209,13 +209,31 @@ void I2STDMAudioMicrophone::stop() {
       this->run_gain_active_.exchange(false)) {
     ESP_LOGD(TAG, "Run gain off (last listener stopped)");
   }
-  // Пре-ролл: слушатель (micro_wake_word) отключился ПОСЛЕ того, как подключился
-  // новый (voice_assistant) — момент «смены караула». Отключающийся источник уже
-  // выключил свой колбэк (MicrophoneSource::stop() ставит enabled_=false ДО
-  // вызова stop()), поэтому реплей достанется только новому слушателю и
-  // micro_wake_word не увидит собственное wake-слово второй раз.
-  if (this->preroll_armed_.load() && this->preroll_take_since_arm_.exchange(false)) {
-    this->preroll_consume_request_.store(true);
+  // Пре-ролл: смена потребителя — по уходу слушателя при взводе, БЕЗ привязки
+  // к порядку start()/stop(). Отключающийся источник уже выключил свой колбэк
+  // (MicrophoneSource::stop() ставит enabled_=false ДО вызова stop()), поэтому
+  // реплей достанется только оставшемуся слушателю и micro_wake_word не увидит
+  // собственное wake-слово второй раз. Два пути:
+  //  (а) take_since_arm: новый слушатель уже успел вызвать start() — классика;
+  //  (б) свежего start() не было, но микрофон держит другой слушатель. Так
+  //      бывает после успешного рана: voice_assistant порой проходит переход в
+  //      STREAMING_RESPONSE мимо STOPPING_MICROPHONE и не останавливает свой
+  //      источник; в следующем ране его mic_source_->start() — no-op (enabled_
+  //      и так true), драйвера start() нет вообще и take_since_arm не взводится.
+  //      Тогда уход wake-слушателя — единственный сигнал смены караула, и без
+  //      этой ветки взвод протухал (arm expired): публикация оставалась
+  //      замороженной и съедала команду, реплея и усиления не было.
+  if (this->preroll_armed_.load()) {
+    const bool take_since_arm = this->preroll_take_since_arm_.exchange(false);
+    const bool others_listening = uxSemaphoreGetCount(this->active_listeners_semaphore_) < MAX_LISTENERS;
+    if (take_since_arm || others_listening) {
+      if (!take_since_arm) {
+        ESP_LOGD(TAG, "Pre-roll: consumer swap without a fresh start (listener left)");
+      }
+      this->preroll_consume_request_.store(true);
+    }
+    // Если это был последний слушатель — задача драйвера остановится, и взвод
+    // потребляет путь перезапуска задачи в mic_task (consume при новом старте).
   }
 }
 
