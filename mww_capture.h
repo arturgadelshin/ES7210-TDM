@@ -141,8 +141,9 @@ static void ensure_init() {
           ++allocated;
         }
       }
-      ESP_LOGI("mwwcap", "init ok: ring=%u, %u wav buffers x %u bytes",
-               (unsigned) RING_BYTES, (unsigned) allocated, (unsigned) WAV_BYTES);
+      ESP_LOGI("mwwcap", "init ok: ring=%u, %u wav buffers x %u bytes, collector=%s:%u",
+               (unsigned) RING_BYTES, (unsigned) allocated, (unsigned) WAV_BYTES,
+               srv_ip, (unsigned) srv_port);
     }
   }
   if (up_task == nullptr && upload_queue != nullptr && free_queue != nullptr) {
