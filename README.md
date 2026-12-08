@@ -118,6 +118,9 @@ ESPHome voice_assistant и micro_wake_word строго моно (max_channels=1
 | `calibration` | `false` | Включить автокалибровку gain при старте и по кнопке |
 | `correct_dc_offset` | `false` | DC offset фильтрация |
 | `debug` | `false` | Лог нормализованной энергии миков |
+| `preroll` | `0ms` | Кольцевой буфер до детекта; взводится `id(<mic>).arm_preroll()` перед `voice_assistant.start`, затем реплеится в стрим (тег `preroll-6`) |
+| `run_gain_auto` | `false` | Автоматическая АРУ live-усиления (лечит слепоту silero VAD и пустые транскрипты GigaAM на тихом входе; при `true` параметр `run_gain` игнорируется) |
+| `run_gain` | `1.0` | Фиксированное усиление live-потока, если АРУ выключена |
 
 **Ручная калибровка**: кнопка "Calibrate Mics" в Home Assistant запускает перекалибровку (работает только при `calibration: true`).
 
@@ -156,59 +159,43 @@ ESPHome voice_assistant и micro_wake_word строго моно (max_channels=1
 ## Сборка и прошивка
 
 ### Требования
-- ESPHome 2026.4+ (установлен в WSL Ubuntu venv)
-- ESP-IDF framework
-- Python esptool
+- Docker-контейнер ESPHome 2026.10+ (каталог репо примонтирован как `/config`)
+- `secrets.yaml` рядом с yaml (в git не входит): ключи `ota_pass`, `fp_collector_url`
+- Устройство доступно по сети для OTA (порт 3232)
 
 ### Команды
 
 ```bash
-# 1. Синхронизировать файлы и скомпилировать
-wsl -d Ubuntu-24.04 -- bash -c \
-  "cp /mnt/e/OpenCODE/VoiceAssistant/tdm_mic.cpp \
-    ~/voice-assistant/custom_components/i2s_tdm_audio/microphone/i2s_tdm_audio_microphone.cpp && \
-   cp /mnt/e/OpenCODE/VoiceAssistant/custom_components/i2s_tdm_audio/microphone/__init__.py \
-    ~/voice-assistant/custom_components/i2s_tdm_audio/microphone/__init__.py && \
-   cp /mnt/e/OpenCODE/VoiceAssistant/custom_components/i2s_tdm_audio/microphone/i2s_tdm_audio_microphone.h \
-    ~/voice-assistant/custom_components/i2s_tdm_audio/microphone/i2s_tdm_audio_microphone.h && \
-   cp /mnt/e/OpenCODE/VoiceAssistant/custom_components/es7210_tdm/es7210_tdm.cpp \
-    ~/voice-assistant/custom_components/es7210_tdm/es7210_tdm.cpp && \
-   cp /mnt/e/OpenCODE/VoiceAssistant/gg-voice-tdm.yaml ~/voice-assistant/gg-voice-tdm.yaml && \
-   source ~/esphome-env/bin/activate && \
-   cd ~/voice-assistant && esphome compile gg-voice-tdm.yaml"
+# Валидация конфига (заодно подтянет external_components с GitHub)
+docker exec esphome esphome config /config/gg-voice-tdm-speed-stt.yaml
 
-# 2. Копировать бинарник
-wsl -d Ubuntu-24.04 -- bash -c \
-  "cp ~/voice-assistant/.esphome/build/gg-voice-tdm/.pioenvs/gg-voice-tdm/firmware.factory.bin \
-   /mnt/e/OpenCODE/VoiceAssistant/gg-voice-tdm-firmware.factory.bin"
+# Сборка
+docker exec esphome esphome compile /config/gg-voice-tdm-speed-stt.yaml
 
-# 3. Прошивка
-python -m esptool --chip esp32s3 --port COM7 --baud 460800 \
-  --before default-reset --after hard-reset \
-  write-flash 0x0 gg-voice-tdm-firmware.factory.bin
+# Прошивка по OTA (адрес и пароль — из yaml / secrets.yaml)
+docker exec esphome esphome upload /config/gg-voice-tdm-speed-stt.yaml
+
+# Логи устройства
+docker exec esphome esphome logs /config/gg-voice-tdm-speed-stt.yaml
 ```
+
+Первая прошивка «с нуля» — esptool по USB: `factory.bin` лежит в `/build/gg-voice-tdm-speed-stt/build/` контейнера.
 
 ## Файловая структура
 
 ```
-VoiceAssistant/
-├── gg-voice-tdm.yaml                    # Основной YAML конфиг ESPHome
-├── tdm_mic.cpp                          # Исходник TDM микрофона (калибровка, VAD, remap)
+├── gg-voice-tdm-speed-stt.yaml          # Основной конфиг устройства (пре-ролл, АРУ, кольцо)
+├── gg-voice-tdm.yaml                    # Базовый конфиг (предыдущая итерация)
+├── gg-voice-tdm-test.yaml               # Тестовый конфиг
+├── mww_capture.h                        # Сбор wake-сэмплов на коллектор (SRV_IP/SRV_PORT внутри)
 ├── components/
-│   ├── es7210_tdm/                      # ES7210 с TDM режимом
-│   │   ├── __init__.py                  # Python схема
-│   │   ├── es7210_tdm.h                 # Заголовок
-│   │   ├── es7210_tdm.cpp               # Реализация (TDM инициализация)
-│   │   └── es7210_tdm_const.h           # Константы регистров
-│   └── i2s_tdm_audio/                   # I2S TDM аудио компонент
-│       ├── __init__.py                  # Python схема
-│       ├── i2s_tdm_audio.h              # Заголовок (port=1)
-│       └── microphone/
-│           ├── __init__.py              # Python схема (debug, calibration параметры)
-│           ├── i2s_tdm_audio_microphone.h  # Заголовок (needs_calibration_, best_mic_)
-│           └── i2s_tdm_audio_microphone.cpp  # (копия tdm_mic.cpp)
+│   ├── es7210_tdm/                      # ES7210 TDM (в сборке — git-тег preroll-6)
+│   ├── i2s_tdm_audio/                   # I2S TDM аудио (тот же тег)
+│   └── speaker_tap/                     # Прозрачный отвод PCM ответа (пульсация кольца)
+├── tdm_mic.cpp                          # Исходник TDM микрофона (история разработки)
 ├── SESSION.md                           # История сессии разработки
-└── README.md                            # Этот файл
+├── README.md                            # Этот файл
+└── secrets.yaml                         # Локально, в git не входит (ota_pass, fp_collector_url)
 ```
 
 ## Home Assistant интеграция
@@ -216,7 +203,8 @@ VoiceAssistant/
 - Voice Assistant pipeline через Wyoming протокол
 - microWakeWord для локального wake word ("милый дом 2")
 - STT/TTS через HA Assist
-- Noise suppression level: 1
+- Noise suppression level: 0 (тишину держат пре-ролл + АРУ)
+- Пре-ролл-синк: после подключения к API прошивка дважды (5 с / 65 с) вызывает `assist_satellite.set_preroll_seconds`; VAD на стороне HA пропускает реплей пре-ролла (нужен форк core с этой механикой)
 - Media player с announcement и media pipeline
 - Кнопка "Calibrate Mics" для ручной перекалибровки микрофонов
 - Select "Sensitivity" для настройки чувствительности wake word
@@ -235,18 +223,15 @@ VoiceAssistant/
 - [x] Ручная калибровка через кнопку в HA — работает
 - [x] VAD-фильтр выбора лучшего микрофона — работает
 - [x] Debug logging через YAML параметр — работает
+- [x] Пре-ролл микрофона (2 с) + АРУ — wake-слово целиком попадает в STT
+- [x] Кольцо-шумометр (комета) + бирюзовая пульсация ответа (speaker_tap)
+- [x] VAD-скип пре-ролла на стороне HA + синк preroll_seconds в DB
 - [ ] Delay-and-sum beamforming (2-3 дня)
 - [ ] AEC (Acoustic Echo Cancellation) — wake word во время музыки
 - [ ] Полный beamforming с DOA (Direction of Arrival)
 
 ## gg-voice-tdm-speed-stt — актуальная конфигурация устройства
 
-Основной конфиг устройства — `gg-voice-tdm-speed-stt.yaml` (сборка docker-контейнером ESPHome, `/config` = корень этого репо). Отличия от базового `gg-voice-tdm.yaml`: пре-ролл микрофона + АРУ, кольцо-индикация (шумомер/пульсация ответа), `components/speaker_tap` (прозрачный отвод PCM ответа), сбор wake-сэмплов на коллектор (`mww_capture.h`).
+Основной конфиг — `gg-voice-tdm-speed-stt.yaml`; сборка и прошивка — раздел «Сборка и прошивка» выше. Отличия от базового `gg-voice-tdm.yaml`: пре-ролл микрофона + АРУ (`preroll: 2000ms`, `run_gain_auto: true`), кольцо-индикация (шумомер-комета + бирюзовая пульсация ответа), `components/speaker_tap` (отвод PCM ответа), сбор wake-сэмплов на коллектор (`mww_capture.h`, адрес — `SRV_IP`/`SRV_PORT` внутри).
 
-Для сборки рядом с yaml нужен `secrets.yaml` (в git не входит):
-```yaml
-ota_pass: "..."
-fp_collector_url: "http://<ip>:8128/fp"
-```
-
-Компоненты `es7210_tdm`/`i2s_tdm_audio` подтягиваются из этого же репозитория по тегу `preroll-6` (см. `external_components` в yaml). Адрес коллектора wake-сэмплов захардкожен в `mww_capture.h` (`SRV_IP`/`SRV_PORT`).
+Пре-ролл согласован с Home Assistant: после коннекта к API прошивка дважды (5 с и 65 с) вызывает `assist_satellite.set_preroll_seconds`, VAD форка HA пропускает реплей пре-ролла — STT получает всё аудио вместе с wake-словом. Компоненты `es7210_tdm`/`i2s_tdm_audio` подтягиваются из этого же репозитория по тегу `preroll-6`.
