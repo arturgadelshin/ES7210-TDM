@@ -49,7 +49,7 @@ external_components:
       # гарантированно скачает именно этот код (новый ref = новый кэш,
       # никаких refresh не нужно). Следующий фикс = новый тег (preroll-4
       # и т.д.) + смена этой строки. После вливания в master - ref: master.
-      ref: preroll-6
+      ref: preroll-7
     components: [es7210_tdm, i2s_tdm_audio]
 
 esphome:
