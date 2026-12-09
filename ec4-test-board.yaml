@@ -7,11 +7,7 @@ substitutions:
   model_2: https://raw.githubusercontent.com/arturgadelshin/wakeword_miluy_dom_2/refs/heads/main/stream_state_internal_quant_1_16_lh.json
   id_2: muliy_dom2_1_17_lh
   external_media_player_id: speaker_media_player_id
-  # Коллектор аудио-диагностики (кнопка «Записать аудио» -> WAV POST /fp).
-  # Адрес — в secrets (как mwwcap у gg-voice), в репо не попадает.
-  fp_collector_host: !secret fp_collector_host
-  fp_collector_port: "8128"
-  # === Преролл: связка прошивка <-> HA ===
+  # === Преролл: связка прошивки <-> HA ===
   # preroll_ms — сколько мс аудио ДО wake-слова драйвер шлёт в HA
   #   (см. preroll у микрофона; "0" = преролл выключен, и HA работает
   #   как сток — VAD ничего не пропускает).
