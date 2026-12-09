@@ -4,6 +4,8 @@
 
 > **09.12.2026**: тег `preroll-7` (драйверы пре-ролла/АРУ) влит в `master` — раньше master держал драйвер ДО порта пре-ролла. Единый источник компонентов для ec4 и gg-voice — форк [esphome-cx-audio-2026.10.2](https://github.com/arturgadelshin/esphome-cx-audio-2026.10.2) (тег `preroll-2`): основной yaml тянет оттуда `es7210_tdm`, `i2s_tdm_audio` и `speaker_tap`; `components/` этого репо — то же состояние байт-в-байт.
 
+> **09.12.2026 (стенд ec4)**: `ec4-test-board.yaml` (классический ESP32 + CX20921) и `partitions.csv` теперь в репо. Его компоненты `cx_audio`/`cx_i2s`/`speaker_tap`/`micro_wake_word` тянутся из того же форка по тегу **`preroll-4`**: `preroll-2` + yield в цикле инференса `micro_wake_word` (на классическом ESP32 инференс душит idle-задачу, task watchdog роняет плату) + предсобранные объектники Synaptics SDK для `cx_audio` (в `preroll-1`–`preroll-3` их не было из-за `.gitignore` стока, сборка ec4 из git падала на configure). Для сборки нужен локальный `secrets.yaml` (ключи: `wifi_ssid`, `wifi_password`, `ap_password`, `fp_collector_host`; адрес OTA — `use_address` в yaml).
+
 ## Аппаратная часть
 
 ### Компоненты

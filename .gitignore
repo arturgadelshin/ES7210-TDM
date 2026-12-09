@@ -16,10 +16,11 @@ secrets.yml
 .DS_Store
 
 # Local-only configs of other devices (not part of this repo)
-ec4-test-board.yaml
 hh.yaml
 test-s3box.yaml
-partitions.csv
+# Vendored copies of the fork's components: ec4-test-board.yaml loads them
+# from the fork by tag (see external_components there); hh.yaml still uses
+# these via path: components
 components/cx_audio/
 components/cx_i2s/
 components/micro_wake_word/
