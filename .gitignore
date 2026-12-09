@@ -22,3 +22,4 @@ test-s3box.yaml
 partitions.csv
 components/cx_audio/
 components/cx_i2s/
+components/micro_wake_word/

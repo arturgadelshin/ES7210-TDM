@@ -36,21 +36,18 @@ substitutions:
   ann_db_max: "-14"   # громче — полная амплитуда волны
 
 external_components:
-  # Локальные компоненты (speaker_tap — прозрачный отвод PCM ответа для
-  # пульсации кольца; правки подхватываются сразу, кэша нет).
-  - source:
-      type: local
-      path: components
-    components: [speaker_tap]
+  # Единый источник компонентов для ec4 и gg-voice: форк esphome 2026.10.2
+  # (github.com/arturgadelshin/esphome-cx-audio-2026.10.2). es7210_tdm +
+  # i2s_tdm_audio — драйверы ES7210/TDM с портом пре-ролла и АРУ
+  # (состояние тега preroll-7 репо ES7210-TDM), speaker_tap — отвод PCM
+  # ответа для пульсации кольца; micro_wake_word — встроенный ESPHome.
+  # Тег = зафиксированный код (новый ref = новый кэш, refresh не нужен);
+  # следующий фикс = новый тег в форке + смена этой строки.
   - source:
       type: git
-      url: https://github.com/arturgadelshin/ES7210-TDM
-      # Тег с патчем пре-ролла (ветка preroll). Тег вместо ветки = ESPHome
-      # гарантированно скачает именно этот код (новый ref = новый кэш,
-      # никаких refresh не нужно). Следующий фикс = новый тег (preroll-4
-      # и т.д.) + смена этой строки. После вливания в master - ref: master.
-      ref: preroll-7
-    components: [es7210_tdm, i2s_tdm_audio]
+      url: https://github.com/arturgadelshin/esphome-cx-audio-2026.10.2
+      ref: preroll-2
+    components: [es7210_tdm, i2s_tdm_audio, speaker_tap]
 
 esphome:
   name: ${name}
