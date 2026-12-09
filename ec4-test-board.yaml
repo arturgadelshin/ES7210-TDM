@@ -27,8 +27,8 @@ substitutions:
   eq_db_max: "-15"
   # Цвет кометы ожидания: тише idle_db_min — оранжевая, ровно посередине
   # диапазона — зелёная, громче idle_db_max — красная.
-  idle_db_min: "-22"
-  idle_db_max: "-5"
+  idle_db_min: "-20"
+  idle_db_max: "-15"
   # Announce (ответ): тише ann_db_min — слабая пульсация,
   # ann_db_max — полная амплитуда волны.
   ann_db_min: "-32"
