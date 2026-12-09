@@ -83,9 +83,12 @@ esphome:
             if (va_src != nullptr) { va_src->set_gain_factor(id(g_va_gain)); }
             auto *mww_src = id(mww)->get_microphone_source();
             if (mww_src != nullptr) { mww_src->set_gain_factor(id(g_mww_gain)); }
-        # Кольцо аудио-диагностики: выделяем PSRAM и задаём коллектор
-        # до старта микрофона (кнопка «Записать аудио»).
-        - lambda: 'id(external_mic)->capture_set_server("${fp_collector_host}", ${fp_collector_port});'
+        # Коллектор аудио-диагностики (capture_set_server -> кольцо записи
+        # 256 КБ PSRAM + копирование каждого кадра) на ec4 ОТКЛЮЧЁН 09.12 по
+        # решению владельца: плата не тянет лишнюю нагрузку/подписки
+        # (зависания микрофона, красное кольцо ожидания). Без этого вызова
+        # драйвер кольцо не выделяет, capture_feed_ — no-op. Диагностика
+        # уровня — по сенсору Peak и логу.
         - micro_wake_word.start:
         - script.execute: reset_led
 
