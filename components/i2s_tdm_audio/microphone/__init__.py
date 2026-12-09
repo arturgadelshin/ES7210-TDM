@@ -18,6 +18,9 @@ DEPENDENCIES = ["i2s_tdm_audio"]
 CONF_CALIBRATION = "calibration"
 CONF_CORRECT_DC_OFFSET = "correct_dc_offset"
 CONF_DEBUG = "debug"
+CONF_PREROLL = "preroll"
+CONF_RUN_GAIN = "run_gain"
+CONF_RUN_GAIN_AUTO = "run_gain_auto"
 
 I2STDMAudioMicrophone = i2s_tdm_audio_ns.class_(
     "I2STDMAudioMicrophone", I2STDMAudioIn, microphone.Microphone, cg.Component
@@ -51,12 +54,30 @@ CONFIG_SCHEMA = (
             cv.Optional(CONF_CALIBRATION, default=False): cv.boolean,
             cv.Optional(CONF_CORRECT_DC_OFFSET, default=False): cv.boolean,
             cv.Optional(CONF_DEBUG, default=False): cv.boolean,
+            # Пре-ролл: сколько миллисекунд аудио, записанного ДО активации
+            # (wake word), отправить подписчикам при следующем старте микрофона.
+            # 0 (по умолчанию) = выключено. Буфер хранится в PSRAM.
+            # Взводится вызовом id(<mic>).arm_preroll() из автоматизации
+            # on_wake_word_detected перед voice_assistant.start.
+            cv.Optional(CONF_PREROLL, default="0ms"): cv.positive_time_period_milliseconds,
+            # Усиление (во сколько раз) потока, отправляемого подписчикам ВО
+            # ВРЕМЯ РАНА: реплей пре-ролла + живой звук после него (то, что ест
+            # HA: SPEEX AGC -> silero VAD -> STT). Сырой поток после усреднения
+            # 4 микрофонов тихий (RMS ~40), из-за чего VAD в HA почти не видит
+            # речь, а STT нестабилен. Живой поток ВНЕ рана (его слушает
+            # micro_wake_word) не усиливается. 1.0 (по умолчанию) = выключено.
+            cv.Optional(CONF_RUN_GAIN, default=1.0): cv.positive_float,
+            # АРУ вместо фиксированного коэффициента: устройство само
+            # подбирает усиление во время рана (по RMS реплея, цель ~600 из
+            # 32768, предел x20, мягкий лимит ±24000) и подстраивает его по
+            # live-потоку. При true run_gain игнорируется. Лечит слепоту
+            # silero VAD и пустые транскрипты GigaAM на тихом входе.
+            cv.Optional(CONF_RUN_GAIN_AUTO, default=False): cv.boolean,
         })
     ).extend(cv.COMPONENT_SCHEMA)
 )
 
 FINAL_VALIDATE_SCHEMA = _set_stream_limits
-
 
 async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
@@ -70,3 +91,6 @@ async def to_code(config):
     cg.add(var.set_bits_per_sample(config[CONF_BITS_PER_SAMPLE]))
     cg.add(var.set_correct_dc_offset(config[CONF_CORRECT_DC_OFFSET]))
     cg.add(var.set_debug(config[CONF_DEBUG]))
+    cg.add(var.set_preroll(config[CONF_PREROLL]))
+    cg.add(var.set_run_gain(config[CONF_RUN_GAIN]))
+    cg.add(var.set_run_gain_auto(config[CONF_RUN_GAIN_AUTO]))

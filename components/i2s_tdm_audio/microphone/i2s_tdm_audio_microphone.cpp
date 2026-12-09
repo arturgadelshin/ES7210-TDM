@@ -8,6 +8,10 @@
 #include "esphome/core/log.h"
 #include "esphome/components/audio/audio.h"
 
+#include <algorithm>
+#include <cmath>
+#include <esp_heap_caps.h>
+
 namespace esphome {
 namespace i2s_tdm_audio {
 
@@ -22,6 +26,40 @@ static const uint32_t NUM_CHANNELS = 8;
 static const size_t FRAME_SZ = 2 * NUM_CHANNELS;
 
 static const uint8_t MIC_SLOTS[4] = {0, 4, 2, 6};
+
+// === Пре-ролл ===
+// Темп "догона": сколько чанков (по READ_DURATION_MS каждый) отправлять за один
+// 16-мс цикл задачи, пока позади живого звука. 8 = ~8х реального времени:
+// 2 секунды пре-ролла уходят в HA примерно за 300 мс. I2S при этом читается как
+// обычно (реальный темп), поэтому DMA не переполняется, а кольцевой буфер VA
+// (512 мс) не успевает затереть начало пре-ролла.
+static const size_t PREROLL_MAX_CHUNKS_PER_CYCLE = 8;
+// Если после взведения (wake word) микрофон не стартовал за это время —
+// реплей отменяется (иначе отложенный старт mww получил бы реплей wake-слова).
+static const uint32_t PREROLL_ARM_EXPIRE_MS = 1500;
+// Тишина, отправляемая ПЕРЕД реплеем: тракт HA (SPEEX AGC + VAD) рассчитан на
+// поток, начинающийся с тишины. Речь сразу в первом чанке (×13 volume) —
+// и SPEEX AGC роняет усиление, и VAD не успевает «остыть»: реплей без
+// тишины-префикса распознаётся STT, но не проходит VAD. 500 мс шлются темпом
+// 8× (~62 мс реального времени) — на задержку почти не влияет.
+static const uint32_t PREROLL_SILENCE_PREFIX_MS = 500;
+
+// === Усиление потока во время рана (для HA-контура) ===
+// АРУ: целевой RMS усиленного сигнала (из 32768). Сырой поток после усреднения
+// 4 микрофонов тихий (RMS 35-90): silero VAD в HA почти не видит речь, а
+// GigaAM-rnnt на длинном входе с «шумным хвостом» выдаёт пустой транскрипт.
+// RMS ~600 — зона уверенной работы обоих (проверено на слотах: x8 давало
+// RMS 280-700 и VAD/STT читали всё), при этом пики даже с gain x20 (~6000)
+// далеки от софт-лимита ±24000.
+static const float PREROLL_AGC_TARGET_RMS = 600.0f;
+// Симметричная зона АРУ на live-потоке (окно 256 мс, по усиленным данным):
+// цель 600, рост при RMS < 0.7x цели, спад при RMS > 1.4x цели. В глубокой
+// тишине (RMS < 20) коэффициент замораживается, чтобы АРУ не «раздувала» фон.
+static const size_t PREROLL_AGC_WINDOW_SAMPLES = 4096;
+static const float PREROLL_AGC_MAX_GAIN = 20.0f;
+// Мягкий лимит сэмпла: запас до полной шкалы, чтобы SPEEX AGC в HA не
+// встретил уже «выжженный» сигнал.
+static const int32_t PREROLL_AGC_SAMPLE_LIMIT = 24000;
 
 enum MicrophoneEventGroupBits : uint32_t {
   COMMAND_STOP = (1 << 0),
@@ -49,6 +87,8 @@ void I2STDMAudioMicrophone::setup() {
   this->audio_stream_info_ = audio::AudioStreamInfo(16, NUM_CHANNELS, this->sample_rate_);
   ESP_LOGI(TAG, "TDM Microphone setup: 16 bits, %d slots, %d Hz",
            NUM_CHANNELS, this->sample_rate_);
+
+  this->preroll_allocate_();
 }
 
 void I2STDMAudioMicrophone::dump_config() {
@@ -58,9 +98,14 @@ void I2STDMAudioMicrophone::dump_config() {
                 "  Bits Per Sample: %d\n"
                 "  Channels: %d\n"
                 "  Sample Rate: %d\n"
-                "  DC offset correction: %s",
+                "  DC offset correction: %s\n"
+                "  Pre-roll: %u ms (%s)\n"
+                "  Run gain: %.1fx%s",
                 static_cast<int8_t>(this->din_pin_), this->bits_per_sample_,
-                NUM_CHANNELS, this->sample_rate_, YESNO(this->correct_dc_offset_));
+                NUM_CHANNELS, this->sample_rate_, YESNO(this->correct_dc_offset_),
+                (unsigned) this->preroll_ms_,
+                (this->preroll_buf_ != nullptr) ? "PSRAM ring buffer" : "disabled",
+                (double) this->run_gain_, this->run_gain_auto_ ? " (auto)" : "");
 }
 
 bool I2STDMAudioMicrophone::start_driver_() {
@@ -141,12 +186,55 @@ void I2STDMAudioMicrophone::start() {
   if (this->is_failed())
     return;
   xSemaphoreTake(this->active_listeners_semaphore_, 0);
+  // Пре-ролл: новый слушатель (voice_assistant) подключился после взвода.
+  // Перезапуск задачи драйвера здесь НЕ используется: start()/stop() — это
+  // семафор-счётчик слушателей, и при смене потребителя micro_wake_word ->
+  // voice_assistant счётчик не опускается до нуля, задача продолжает работать.
+  if (this->preroll_armed_.load()) {
+    this->preroll_take_since_arm_.store(true);
+  }
 }
 
 void I2STDMAudioMicrophone::stop() {
   if (this->state_ == microphone::STATE_STOPPED || this->is_failed())
     return;
   xSemaphoreGive(this->active_listeners_semaphore_);
+  // Конец рана (voice_assistant отключился, взвода нет): отключаем усиление
+  // потока — дальше микрофон снова слушает micro_wake_word, которому нужен
+  // сырой уровень. НО: пока реплей не доставлен, гейн не трогаем — между
+  // consume и первой публикацией может случиться лишний stop/start
+  // (голосовой ассистент рестартит микрофон при открытии сессии), и усиление
+  // обязано пережить эти рестарты.
+  if (!this->preroll_armed_.load() && !this->preroll_replay_active_ &&
+      this->run_gain_active_.exchange(false)) {
+    ESP_LOGD(TAG, "Run gain off (last listener stopped)");
+  }
+  // Пре-ролл: смена потребителя — по уходу слушателя при взводе, БЕЗ привязки
+  // к порядку start()/stop(). Отключающийся источник уже выключил свой колбэк
+  // (MicrophoneSource::stop() ставит enabled_=false ДО вызова stop()), поэтому
+  // реплей достанется только оставшемуся слушателю и micro_wake_word не увидит
+  // собственное wake-слово второй раз. Два пути:
+  //  (а) take_since_arm: новый слушатель уже успел вызвать start() — классика;
+  //  (б) свежего start() не было, но микрофон держит другой слушатель. Так
+  //      бывает после успешного рана: voice_assistant порой проходит переход в
+  //      STREAMING_RESPONSE мимо STOPPING_MICROPHONE и не останавливает свой
+  //      источник; в следующем ране его mic_source_->start() — no-op (enabled_
+  //      и так true), драйвера start() нет вообще и take_since_arm не взводится.
+  //      Тогда уход wake-слушателя — единственный сигнал смены караула, и без
+  //      этой ветки взвод протухал (arm expired): публикация оставалась
+  //      замороженной и съедала команду, реплея и усиления не было.
+  if (this->preroll_armed_.load()) {
+    const bool take_since_arm = this->preroll_take_since_arm_.exchange(false);
+    const bool others_listening = uxSemaphoreGetCount(this->active_listeners_semaphore_) < MAX_LISTENERS;
+    if (take_since_arm || others_listening) {
+      if (!take_since_arm) {
+        ESP_LOGD(TAG, "Pre-roll: consumer swap without a fresh start (listener left)");
+      }
+      this->preroll_consume_request_.store(true);
+    }
+    // Если это был последний слушатель — задача драйвера остановится, и взвод
+    // потребляет путь перезапуска задачи в mic_task (consume при новом старте).
+  }
 }
 
 void I2STDMAudioMicrophone::stop_driver_() {
@@ -214,6 +302,246 @@ static void apply_gain_(uint8_t *buf, size_t len, const float gain[4]) {
   }
 }
 
+// === Пре-ролл: кольцевой буфер ===
+
+void I2STDMAudioMicrophone::preroll_allocate_() {
+  if (this->preroll_ms_ == 0)
+    return;
+
+  // Ёмкость = пре-ролл + запас: пока позиция чтения догоняет запись (реплей),
+  // в кольце параллельно накапливается живой звук, который тоже должен дойти
+  // до подписчиков без потери. Запас = половина пре-ролла, но не меньше 500 мс.
+  const uint32_t margin_ms = std::max(this->preroll_ms_ / 2, (uint32_t) 500);
+  const uint32_t capacity_ms = this->preroll_ms_ + margin_ms;
+  this->preroll_capacity_ = (size_t) capacity_ms * this->sample_rate_ / 1000;
+  this->preroll_chunk_samples_ = (size_t) READ_DURATION_MS * this->sample_rate_ / 1000;
+  const size_t bytes = this->preroll_capacity_ * sizeof(int16_t);
+
+  this->preroll_buf_ = (int16_t *) heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
+  if (this->preroll_buf_ == nullptr) {
+    ESP_LOGW(TAG, "Pre-roll: PSRAM alloc of %u bytes failed, pre-roll disabled", (unsigned) bytes);
+    this->preroll_ms_ = 0;
+    this->preroll_capacity_ = 0;
+    return;
+  }
+  ESP_LOGI(TAG, "Pre-roll buffer: %u ms (%u samples, %u KB in PSRAM), replay pace %u chunks/cycle",
+           (unsigned) capacity_ms, (unsigned) this->preroll_capacity_, (unsigned) (bytes / 1024),
+           (unsigned) PREROLL_MAX_CHUNKS_PER_CYCLE);
+}
+
+void I2STDMAudioMicrophone::arm_preroll() {
+  if (this->preroll_buf_ == nullptr)
+    return;
+  this->preroll_take_since_arm_.store(false);
+  this->preroll_consume_request_.store(false);
+  this->preroll_armed_ms_.store(millis());
+  this->preroll_armed_.store(true);
+  ESP_LOGD(TAG, "Pre-roll armed");
+}
+
+void I2STDMAudioMicrophone::preroll_append_(const uint8_t *data, size_t len) {
+  if (this->preroll_buf_ == nullptr)
+    return;
+  const size_t frames = len / FRAME_SZ;
+  for (size_t f = 0; f < frames; f++) {
+    int16_t s;
+    memcpy(&s, &data[f * FRAME_SZ], 2);
+    this->preroll_buf_[this->preroll_head_] = s;
+    this->preroll_head_ = (this->preroll_head_ + 1) % this->preroll_capacity_;
+    this->preroll_total_++;
+  }
+}
+
+void I2STDMAudioMicrophone::preroll_consume_arm_() {
+  if (this->preroll_buf_ == nullptr)
+    return;
+  if (!this->preroll_armed_.exchange(false))
+    return;
+
+  this->preroll_take_since_arm_.store(false);
+
+  const uint32_t armed_ms = this->preroll_armed_ms_.load();
+  const uint32_t age = millis() - armed_ms;
+  if (age > PREROLL_ARM_EXPIRE_MS) {
+    ESP_LOGW(TAG, "Pre-roll armed but the consumer change happened %u ms later, replay skipped", (unsigned) age);
+    // Публикация была заморожена с момента взвода — пропускаем накопленный
+    // backlog, чтобы «задержанный» звук не вылился пачкой после разморозки.
+    this->preroll_read_idx_ = this->preroll_head_;
+    this->preroll_read_counter_ = this->preroll_total_;
+    return;
+  }
+
+  const size_t preroll_samples = (size_t) this->preroll_ms_ * this->sample_rate_ / 1000;
+  // В кольце валидны только последние min(total, capacity) сэмплов.
+  // Отматываемся от ТЕКУЩЕЙ позиции записи (consume выполняется в контексте
+  // mic_task — единственного писателя): реплей = [сейчас-2с .. сейчас], а за
+  // ним сразу живой звук — без дубля хвоста wake-слова между реплеем и live.
+  const uint64_t total_now = this->preroll_total_;
+  const size_t valid = (size_t) std::min<uint64_t>(total_now, this->preroll_capacity_);
+  // Кламп на сэмплы, записанные с последнего старта задачи: если задача стояла
+  // (микрофон был полностью остановлен), в кольце за позицией записи лежат
+  // хвосты прошлых ранов — их в реплей не берём, реплей укорачивается.
+  const uint64_t recorded_since_task_start = total_now - this->preroll_total_at_task_start_;
+  const size_t avail = (size_t) std::min<uint64_t>(valid, recorded_since_task_start);
+  const size_t want = std::min(avail, preroll_samples);
+  if (want == 0)
+    return;
+
+  this->preroll_read_idx_ = (this->preroll_head_ + this->preroll_capacity_ - want) % this->preroll_capacity_;
+  this->preroll_read_counter_ = total_now - want;
+  this->preroll_silence_left_ = (size_t) PREROLL_SILENCE_PREFIX_MS * this->sample_rate_ / 1000;
+  this->preroll_replay_active_ = true;
+  this->preroll_replay_started_ms_ = millis();
+  // Усиление потока для HA-контура (VAD/STT): включено ровно на ран — с
+  // реплея до конца рана. Выключается только новым mww-циклом (старт задачи
+  // без взвода и без реплея) или уходом последнего слушателя после реплея —
+  // рестарты задачи в середине рана усиление переживают.
+  if (this->run_gain_auto_ || this->run_gain_ > 1.0f) {
+    this->run_gain_active_.store(true);
+    if (this->run_gain_auto_) {
+      // АРУ: стартовый коэффициент — по RMS реплейных сэмплов (кольцо),
+      // дальше подстраивается по live-потоку в preroll_publish_.
+      float energy = 0.0f;
+      for (size_t i = 0; i < want; i++) {
+        int16_t s;
+        memcpy(&s, &this->preroll_buf_[(this->preroll_read_idx_ + i) % this->preroll_capacity_], 2);
+        energy += (float) s * (float) s;
+      }
+      const float rms = sqrtf(energy / (float) want);
+      float gain = (rms > 1.0f) ? (PREROLL_AGC_TARGET_RMS / rms) : PREROLL_AGC_MAX_GAIN;
+      if (gain < 1.0f)
+        gain = 1.0f;
+      if (gain > PREROLL_AGC_MAX_GAIN)
+        gain = PREROLL_AGC_MAX_GAIN;
+      this->agc_gain_ = gain;
+      this->agc_energy_ = 0.0f;
+      this->agc_samples_ = 0;
+    } else {
+      this->agc_gain_ = this->run_gain_;
+    }
+    ESP_LOGI(TAG, "Pre-roll: run gain on (%s, x%.1f)", this->run_gain_auto_ ? "auto" : "fixed", this->agc_gain_);
+  }
+  ESP_LOGI(TAG, "Pre-roll: replaying %u ms of audio recorded before the wake word",
+           (unsigned) (want * 1000 / this->sample_rate_));
+}
+
+void I2STDMAudioMicrophone::preroll_task_cycle_() {
+  if (!this->preroll_armed_.load())
+    return;
+  if (this->preroll_consume_request_.exchange(false)) {
+    this->preroll_consume_arm_();
+    return;
+  }
+  if ((uint32_t) (millis() - this->preroll_armed_ms_.load()) > PREROLL_ARM_EXPIRE_MS) {
+    this->preroll_armed_.store(false);
+    this->preroll_take_since_arm_.store(false);
+    if (this->run_gain_active_.exchange(false)) {
+      ESP_LOGD(TAG, "Run gain off (arm expired)");
+    }
+    // Публикация была заморожена с момента взвода: пропускаем накопленный
+    // backlog и продолжаем живым потоком, не выливая «задержанный» звук.
+    this->preroll_read_idx_ = this->preroll_head_;
+    this->preroll_read_counter_ = this->preroll_total_;
+    ESP_LOGD(TAG, "Pre-roll arm expired without a consumer change");
+  }
+}
+
+void I2STDMAudioMicrophone::preroll_publish_(std::vector<uint8_t> &chunk) {
+  // Публикация из кольца: сначала реплей пре-ролла, затем накопленный живой звук,
+  // затем — обычный режим (по одному свежему чанку за цикл). Чанки собираются как
+  // TDM-фреймы (int16 в слоте 0, остальные слоты нулевые) — формат идентичен
+  // живому потоку: voice_assistant и micro_wake_word читают только канал 0.
+  //
+  // Пока взвод не потреблён (между wake-детектом и сменой потребителя) публикация
+  // ЗАМОРОЖЕНА: живой хвост wake-слова не должен уходить в HA до отмотки — иначе
+  // он дублируется в начале реплея, а его громкий первый чанк «встревоживает»
+  // SPEEX AGC в HA (тот роняет усиление, и VAD перестаёт видеть речь).
+  if (this->preroll_armed_.load() && !this->preroll_replay_active_) {
+    return;
+  }
+
+  size_t published_chunks = 0;
+
+  // Префикс-тишина перед реплеем: HA-тракт (SPEEX AGC + silero VAD) настроен на
+  // поток, начинающийся с тишины — так жила система до пре-ролла.
+  if (this->preroll_replay_active_ && (this->preroll_silence_left_ > 0)) {
+    while ((published_chunks < PREROLL_MAX_CHUNKS_PER_CYCLE) && (this->preroll_silence_left_ > 0)) {
+      const size_t k = std::min(this->preroll_chunk_samples_, this->preroll_silence_left_);
+      chunk.resize(k * FRAME_SZ);
+      memset(chunk.data(), 0, k * FRAME_SZ);
+      this->data_callbacks_.call(chunk);
+      this->preroll_silence_left_ -= k;
+      published_chunks++;
+    }
+    if (this->preroll_silence_left_ > 0) {
+      // Тишину ещё не дослали — реплей начнётся в следующем цикле
+      this->preroll_replaying_.store(true);
+      return;
+    }
+  }
+
+  while (published_chunks < PREROLL_MAX_CHUNKS_PER_CYCLE) {
+    const size_t backlog = (size_t) (this->preroll_total_ - this->preroll_read_counter_);
+    if (backlog == 0)
+      break;
+    const size_t k = std::min(this->preroll_chunk_samples_, backlog);
+    // Если после этого чанка ещё остался запас — это реплей, а не свежий звук
+    this->preroll_replaying_.store(backlog > k);
+    chunk.resize(k * FRAME_SZ);
+    // Усиление для HA-контура (включено ровно на время рана): исходный поток
+    // после усреднения 4 микрофонов тихий, из-за чего silero VAD в HA не
+    // видит речь, а GigaAM-rnnt на длинном входе выдаёт пустой транскрипт.
+    const bool amplify =
+        this->run_gain_active_.load() && (this->run_gain_auto_ || this->run_gain_ > 1.0f);
+    // Реплей усиляем, live-чанки ещё и измеряем (для подстройки АРУ).
+    const bool live_chunk = !this->preroll_replaying_.load();
+    const float gain = this->agc_gain_;
+    for (size_t i = 0; i < k; i++) {
+      int16_t s;
+      memcpy(&s, &this->preroll_buf_[(this->preroll_read_idx_ + i) % this->preroll_capacity_], 2);
+      if (amplify) {
+        const int32_t v = (int32_t) lroundf((float) s * gain);
+        s = (int16_t) std::min(std::max(v, -PREROLL_AGC_SAMPLE_LIMIT), PREROLL_AGC_SAMPLE_LIMIT);
+      }
+      memcpy(&chunk[i * FRAME_SZ], &s, 2);
+      if (amplify && live_chunk) {
+        this->agc_energy_ += (float) s * (float) s;
+      }
+    }
+    if (amplify && live_chunk) {
+      this->agc_samples_ += k;
+      if (this->agc_samples_ >= PREROLL_AGC_WINDOW_SAMPLES) {  // 256 мс live
+        const float rms = sqrtf(this->agc_energy_ / (float) this->agc_samples_);
+        // Симметричная зона вокруг цели 600: рост до 0.7x цели, спад от 1.4x
+        // цели. Прежний гистерезис [250..3200] был «мёртвой зоной»: тихая
+        // live-речь (RMS 210-300 после усиления) застревала без подстройки.
+        if (rms > 20.0f && rms < PREROLL_AGC_TARGET_RMS * 0.7f) {
+          const float ng = std::min(this->agc_gain_ * 1.4f, PREROLL_AGC_MAX_GAIN);
+          ESP_LOGI(TAG, "AGC window: rms=%.0f gain %.2f -> %.2f (up)", rms, this->agc_gain_, ng);
+          this->agc_gain_ = ng;
+        } else if (rms > PREROLL_AGC_TARGET_RMS * 1.4f) {
+          const float ng = std::max(this->agc_gain_ / 1.4f, 1.0f);
+          ESP_LOGI(TAG, "AGC window: rms=%.0f gain %.2f -> %.2f (down)", rms, this->agc_gain_, ng);
+          this->agc_gain_ = ng;
+        }
+        this->agc_energy_ = 0.0f;
+        this->agc_samples_ = 0;
+      }
+    }
+    this->data_callbacks_.call(chunk);
+    this->preroll_read_idx_ = (this->preroll_read_idx_ + k) % this->preroll_capacity_;
+    this->preroll_read_counter_ += k;
+    published_chunks++;
+
+    if (this->preroll_replay_active_ && (this->preroll_read_counter_ == this->preroll_total_)) {
+      this->preroll_replay_active_ = false;
+      ESP_LOGI(TAG, "Pre-roll replay sent in %u ms (%u chunks), live audio resumed",
+               (unsigned) (millis() - this->preroll_replay_started_ms_), (unsigned) published_chunks);
+    }
+  }
+  this->preroll_replaying_.store(false);
+}
+
 void I2STDMAudioMicrophone::mic_task(void *params) {
   I2STDMAudioMicrophone *mic = (I2STDMAudioMicrophone *) params;
   xEventGroupSetBits(mic->event_group_, MicrophoneEventGroupBits::TASK_STARTING);
@@ -222,8 +550,32 @@ void I2STDMAudioMicrophone::mic_task(void *params) {
     const size_t bytes_to_read = mic->audio_stream_info_.ms_to_bytes(READ_DURATION_MS);
     std::vector<uint8_t> samples;
     samples.reserve(bytes_to_read);
+    std::vector<uint8_t> preroll_chunk;
+    if (mic->preroll_buf_ != nullptr) {
+      preroll_chunk.resize(mic->preroll_chunk_samples_ * FRAME_SZ);
+    }
 
     xEventGroupSetBits(mic->event_group_, MicrophoneEventGroupBits::TASK_RUNNING);
+    ESP_LOGD(TAG, "Mic task started (armed=%d replay=%d gain=%d)",
+             mic->preroll_armed_.load() ? 1 : 0, mic->preroll_replay_active_ ? 1 : 0,
+             mic->run_gain_active_.load() ? 1 : 0);
+
+    // Новый цикл wake-детекта: усиление потока выключено (его включит только
+    // consume при взведённом пре-ролле). НО если реплей в пути — рестарт
+    // задачи СЕРЕДИНА рана: гейн не трогаем (иначе реплей уйдёт неусиленным:
+    // consume уже погасил взвод и не сработает повторно). Фиксируем счётчик
+    // кольца: отмотка не должна уходить в данные, записанные до старта задачи.
+    if (!mic->preroll_armed_.load() && !mic->preroll_replay_active_ && mic->preroll_silence_left_ == 0) {
+      mic->run_gain_active_.store(false);
+    }
+    mic->preroll_total_at_task_start_ = mic->preroll_total_;
+
+    // Взведённый пре-ролл (wake word), путь ПЕРЕЗАПУСКА задачи: потребители
+    // разошлись по времени (mww успел полностью остановить микрофон до старта
+    // voice_assistant). Отматываем чтение назад ДО первой публикации.
+    if (mic->preroll_buf_ != nullptr) {
+      mic->preroll_consume_arm_();
+    }
 
     const uint32_t CALIBRATION_FRAMES = 180;
     uint64_t cal_energy[4] = {0};
@@ -244,6 +596,13 @@ void I2STDMAudioMicrophone::mic_task(void *params) {
 
     while (!(xEventGroupGetBits(mic->event_group_) & MicrophoneEventGroupBits::COMMAND_STOP)) {
       if (mic->data_callbacks_.size() > 0) {
+        // Пре-ролл, основной путь (задача НЕ перезапускается): ждём отмотки
+        // по факту смены потребителя (флаг ставит stop() от micro_wake_word),
+        // до этого публикация в preroll_publish_ заморожена.
+        if (mic->preroll_buf_ != nullptr) {
+          mic->preroll_task_cycle_();
+        }
+
         if (mic->needs_calibration_ && mic->calibration_) {
           mic->needs_calibration_ = false;
           memset(cal_energy, 0, sizeof(cal_energy));
@@ -353,7 +712,18 @@ void I2STDMAudioMicrophone::mic_task(void *params) {
           mic->fix_dc_offset_(samples);
         }
 
-        mic->data_callbacks_.call(samples);
+        // === Пре-ролл ===
+        // Каждый обработанный чанк сначала пишется в кольцо (данные переживают
+        // остановку задачи драйвера между mww и voice_assistant), а публикуется
+        // из позиции чтения: обычно это только что записанный чанк, а после
+        // взведения — сначала записанный ранее пре-ролл, темпом до 8 чанков
+        // за цикл.
+        mic->preroll_append_(samples.data(), bytes_read);
+        if (mic->preroll_buf_ == nullptr) {
+          mic->data_callbacks_.call(samples);
+        } else {
+          mic->preroll_publish_(preroll_chunk);
+        }
       } else {
         vTaskDelay(pdMS_TO_TICKS(READ_DURATION_MS));
       }
