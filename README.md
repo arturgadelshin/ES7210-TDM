@@ -2,6 +2,8 @@
 
 Кастомная плата голосового ассистента на базе ESP32-S3 с Ethernet (W5500), 4 микрофонами через ES7210 (TDM), спикером через ES8311, LED-кольцом WS2812 и реле.
 
+> **09.12.2026**: тег `preroll-7` (драйверы пре-ролла/АРУ) влит в `master` — раньше master держал драйвер ДО порта пре-ролла. Единый источник компонентов для ec4 и gg-voice — форк [esphome-cx-audio-2026.10.2](https://github.com/arturgadelshin/esphome-cx-audio-2026.10.2) (тег `preroll-2`): основной yaml тянет оттуда `es7210_tdm`, `i2s_tdm_audio` и `speaker_tap`; `components/` этого репо — то же состояние байт-в-байт.
+
 ## Аппаратная часть
 
 ### Компоненты
@@ -118,7 +120,7 @@ ESPHome voice_assistant и micro_wake_word строго моно (max_channels=1
 | `calibration` | `false` | Включить автокалибровку gain при старте и по кнопке |
 | `correct_dc_offset` | `false` | DC offset фильтрация |
 | `debug` | `false` | Лог нормализованной энергии миков |
-| `preroll` | `0ms` | Кольцевой буфер до детекта; взводится `id(<mic>).arm_preroll()` перед `voice_assistant.start`, затем реплеится в стрим (тег `preroll-6`) |
+| `preroll` | `0ms` | Кольцевой буфер до детекта; взводится `id(<mic>).arm_preroll()` перед `voice_assistant.start`, затем реплеится в стрим (тег `preroll-7`) |
 | `run_gain_auto` | `false` | Автоматическая АРУ live-усиления (лечит слепоту silero VAD и пустые транскрипты GigaAM на тихом входе; при `true` параметр `run_gain` игнорируется) |
 | `run_gain` | `1.0` | Фиксированное усиление live-потока, если АРУ выключена |
 
@@ -189,8 +191,8 @@ docker exec esphome esphome logs /config/gg-voice-tdm-speed-stt.yaml
 ├── gg-voice-tdm-test.yaml               # Тестовый конфиг
 ├── mww_capture.h                        # Сбор wake-сэмплов на коллектор (адрес — из yaml/secrets)
 ├── components/
-│   ├── es7210_tdm/                      # ES7210 TDM (в сборке — git-тег preroll-6)
-│   ├── i2s_tdm_audio/                   # I2S TDM аудио (тот же тег)
+│   ├── es7210_tdm/                      # ES7210 TDM (состояние тега preroll-7, влито в master)
+│   ├── i2s_tdm_audio/                   # I2S TDM аудио (состояние тега preroll-7)
 │   └── speaker_tap/                     # Прозрачный отвод PCM ответа (пульсация кольца)
 ├── tdm_mic.cpp                          # Исходник TDM микрофона (история разработки)
 ├── SESSION.md                           # История сессии разработки
@@ -234,4 +236,4 @@ docker exec esphome esphome logs /config/gg-voice-tdm-speed-stt.yaml
 
 Основной конфиг — `gg-voice-tdm-speed-stt.yaml`; сборка и прошивка — раздел «Сборка и прошивка» выше. Отличия от базового `gg-voice-tdm.yaml`: пре-ролл микрофона + АРУ (`preroll: 2000ms`, `run_gain_auto: true`), кольцо-индикация (шумомер-комета + бирюзовая пульсация ответа), `components/speaker_tap` (отвод PCM ответа), сбор wake-сэмплов на коллектор (`mww_capture.h`; адрес задаётся в yaml — `fp_collector_host` из `secrets.yaml`, порт — подстановка `fp_collector_port`).
 
-Пре-ролл согласован с Home Assistant: после коннекта к API прошивка дважды (5 с и 65 с) вызывает `assist_satellite.set_preroll_seconds`, VAD форка HA пропускает реплей пре-ролла — STT получает всё аудио вместе с wake-словом. Компоненты `es7210_tdm`/`i2s_tdm_audio` подтягиваются из этого же репозитория по тегу `preroll-6`.
+Пре-ролл согласован с Home Assistant: после коннекта к API прошивка дважды (5 с и 65 с) вызывает `assist_satellite.set_preroll_seconds`, VAD форка HA пропускает реплей пре-ролла — STT получает всё аудио вместе с wake-словом. Компоненты `es7210_tdm`/`i2s_tdm_audio`/`speaker_tap` подтягиваются из единого репозитория [esphome-cx-audio-2026.10.2](https://github.com/arturgadelshin/esphome-cx-audio-2026.10.2) по тегу `preroll-2` (то же состояние — в `components/` этого репо).
