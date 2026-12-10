@@ -720,6 +720,28 @@ sensor:
     peak:
       name: Peak
     measurement_duration: 500ms
+# =============== BINARY SENSORS ===============
+# Индикатор VAD micro_wake_word: ON — VAD-модель видит речь (сумма
+# вероятностей в окне 5 слайсов по 10 мс выше cutoff 0.50), OFF — тишина.
+# В логах VAD не виден: строка модели при загрузке — уровень CONFIG,
+# «Wake word model predicts ..., but VAD model doesn't» — DEBUG, а сборка
+# с logger level INFO их вырезает. По этой сущности проверяем, что VAD
+# реально работает: говорим -> ON, молчим -> OFF; ON постоянно в тишине -
+# VAD ничего не отсекает (вход слишком горячий); OFF всегда - модель
+# ничего не видит. Обновляется только пока инференс запущен: в ране mww
+# остановлен, индикатор замирает на последнем значении.
+# Требует ключ «vad:» в micro_wake_word (get_vad_state() существует только
+# при USE_MICRO_WAKE_WORD_VAD).
+binary_sensor:
+  - platform: template
+    name: "VAD speech"
+    id: vad_speech
+    entity_category: diagnostic
+    filters:
+      # не дребезжит на границе порога и не сыплет состояниями в HA
+      - delayed_off: 200ms
+    lambda: return id(mww).get_vad_state();
+
 # =============== BUTTON ===============
 button:
   - platform: restart
