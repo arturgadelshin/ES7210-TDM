@@ -735,15 +735,6 @@ sensor:
 # остановлен, индикатор замирает на последнем значении.
 # Требует ключ «vad:» в micro_wake_word (get_vad_state() существует только
 # при USE_MICRO_WAKE_WORD_VAD).
-binary_sensor:
-  - platform: template
-    name: "VAD speech"
-    id: vad_speech
-    entity_category: diagnostic
-    filters:
-      # не дребезжит на границе порога и не сыплет состояниями в HA
-      - delayed_off: 200ms
-    lambda: return id(mww).get_vad_state();
 
 # =============== BUTTON ===============
 button:
