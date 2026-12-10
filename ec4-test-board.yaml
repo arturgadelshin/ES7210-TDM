@@ -700,11 +700,6 @@ light:
 sensor:
   # Диагностика памяти: PSRAM (кольцо пре-ролла живёт там) и крупнейший
   # свободный блок внутренней кучи (микшер/медиа-буферы).
-  - platform: debug
-    block:
-      name: "Largest Free Block"
-    psram:
-      name: "Free PSRAM"
   - platform: wifi_signal
     name: "WiFi Signal, dB"
     id: wifi_signal_db
