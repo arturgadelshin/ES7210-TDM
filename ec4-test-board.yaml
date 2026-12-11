@@ -316,7 +316,19 @@ media_player:
     on_idle:
       - delay: 250ms
       - switch.turn_off: dac_mode
-      - micro_wake_word.start:
+      # Гвард (11.12): не стартовать mww, пока идёт ран VA. В ask-ране
+      # (assist_satellite.ask_question) этот on_idle приходит ПОСЛЕ
+      # voice_assistant.on_start (pre-announce уже отыграл, ран идёт), и
+      # безусловный старт заново включал инференс mww+VAD внутри рана —
+      # подозреваемая причина «Audio stream stalled» 10.12 (проверяется
+      # логом платы). mww после рана возвращает mww_resume (on_end/on_error).
+      - if:
+          condition:
+            voice_assistant.is_running:
+          then:
+            - logger.log: "media on_idle: VA run active - mww start skipped (guard)"
+          else:
+            - micro_wake_word.start:
       - script.execute: reset_led
 
 # =============== MICRO WAKE WORD ===============
