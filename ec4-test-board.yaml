@@ -15,10 +15,11 @@ substitutions:
   #   (преролл + ~0.2 с запаса; STT получает всё аудио целиком).
   preroll_ms: "2000"
   preroll_skip_s: "2.2"
-  # Спутник этого устройства в HA (кому сообщать преролл). Entity назван по
-  # заголовку записи интеграции ESPHome в ha-test (ec4-1-2-gh), а не по имени
-  # устройства — сверено по entity_registry.
-  ha_satellite: "assist_satellite.ec4_1_2_gh_none"
+  # Спутник этого устройства в HA в yaml НЕ задаётся: HA (форк) сам
+  # подставляет спутника этой записи ESPHome, когда плата вызывает
+  # assist_satellite.set_preroll_seconds без entity_id. Именем платы его
+  # не вывести: entity id выдаётся при добавлении устройства и не следует
+  # за name (у ec4 это assist_satellite.ec4_1_2_gh_none).
   # === LED-кольцо: dBFS-диапазоны эффектов (стартовые с gg-voice,
   # подстроим по ec4 по логам) ===
   # Эквалайзер (прослушивание): ниже eq_db_min — тишина (слабое свечение),
@@ -138,6 +139,8 @@ api:
   # всё аудио целиком). Сервис set_preroll_seconds есть только в форке HA;
   # на стоковом HA вызов уйдёт в on_error (просто запись в лог) — ничего
   # не ломается, HA работает как обычный спутник без преролла.
+  # entity_id не указываем: HA (форк) подставляет спутника этой записи
+  # ESPHome (см. комментарий в substitutions).
   on_client_connected:
     # Первый вызов — быстро (5с): для случая, когда HA уже полностью работает
     # (например, перезагрузка самого устройства).
@@ -145,7 +148,6 @@ api:
     - homeassistant.action:
         action: assist_satellite.set_preroll_seconds
         data:
-          entity_id: ${ha_satellite}
           value: "${preroll_skip_s}"
         on_error:
           - logger.log: "set_preroll_seconds: сервис недоступен (HA не готов или стоковый)"
@@ -157,7 +159,6 @@ api:
     - homeassistant.action:
         action: assist_satellite.set_preroll_seconds
         data:
-          entity_id: ${ha_satellite}
           value: "${preroll_skip_s}"
   services:
     - service: set_mic_hw
