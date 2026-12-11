@@ -480,6 +480,12 @@ script:
       # ANNOUNCING успевает подняться, и guard ниже не даёт скрипту
       # перебить эффект "Announce" (on_end VA срабатывает ещё ДО старта
       # воспроизведения ответа). После ответа on_idle сам вернёт Idle.
+      # 11.12: в ask-ране media on_idle приходит уже ПОСЛЕ старта рана, и
+      # безусловный Idle гасил эквалайзер через ~0,37 с после on_listening
+      # (лог платы 11:08:13: Equalizer -> Idle, ран слушал ещё 7 с). Тот же
+      # гвард, что для mww: пока ран VA идёт, кольцо не трогаем — его ведут
+      # on_listening и старт ответа; после рана on_end/on_error зовут
+      # reset_led снова.
       - delay: 250ms
       - if:
           condition:
@@ -490,17 +496,23 @@ script:
           else:
             - if:
                 condition:
-                  switch.is_on: night_mode
+                  voice_assistant.is_running:
                 then:
-                  - light.turn_on:
-                      id: led_ring
-                      effect: "Idle"
-                      brightness: 30%
+                  - logger.log: "reset_led: идёт ран VA, кольцо не трогаем"
                 else:
-                  - light.turn_on:
-                      id: led_ring
-                      effect: "Idle"
-                      brightness: 100%
+                  - if:
+                      condition:
+                        switch.is_on: night_mode
+                      then:
+                        - light.turn_on:
+                            id: led_ring
+                            effect: "Idle"
+                            brightness: 30%
+                      else:
+                        - light.turn_on:
+                            id: led_ring
+                            effect: "Idle"
+                            brightness: 100%
 
   # Единая точка перезапуска mww после рана — покрывает любой финал:
   #  - «тихий ран» (HA не вернул ни ответа, ни ошибки): media on_idle не
@@ -512,6 +524,12 @@ script:
   #    ронял watchdog core 0 (краши 12:46 и 16:04).
   # Двойной старт (media on_idle стартует тоже) безвреден: mww пишет
   # warning "already running" и продолжает работать.
+  # 11.12: после конца воспроизведения не стартовать mww, пока идёт чужой ран
+  #    (ask-ран стартует через 0.03-0.09 с после idle — mww_resume предыдущего
+  #    рана запускал инференс внутри стрима; watchdog core 1, краши 10:22:24 и
+  #    10:23:47). Старт — когда ран закончился; от «оглохшей» платы страховка
+  #    60 с. Если к этому моменту ран уже идёт новый on_end, mode: restart
+  #    перезапустит скрипт.
   - id: mww_resume
     mode: restart
     then:
@@ -521,6 +539,11 @@ script:
             lambda: 'return id(${external_media_player_id}).state != media_player::MEDIA_PLAYER_STATE_IDLE;'
           then:
             - delay: 500ms
+      - wait_until:
+          condition:
+            not:
+              voice_assistant.is_running:
+          timeout: 60s
       - micro_wake_word.start
 
 # =============== SWITCHES ===============
