@@ -78,12 +78,9 @@ esphome:
               api.connected:
             timeout: 2min
         - delay: 1.5s
-        - lambda: |-
-            id(external_mic)->set_mic_gain((float) id(g_mic_gain));
-            auto *va_src = id(voice_asst)->get_microphone_source();
-            if (va_src != nullptr) { va_src->set_gain_factor(id(g_va_gain)); }
-            auto *mww_src = id(mww)->get_microphone_source();
-            if (mww_src != nullptr) { mww_src->set_gain_factor(id(g_mww_gain)); }
+        # Усиления — только из yaml (mic_gain у микрофона, gain_factor у
+        # mww/VA). globals g_*_gain и сервис set_mic_hw убраны 14.12:
+        # удалённая подстройка усиления на флоте не нужна.
         # Коллектор аудио-диагностики (capture_set_server -> кольцо записи
         # 256 КБ PSRAM + копирование каждого кадра) на ec4 ОТКЛЮЧЁН 09.12 по
         # решению владельца: плата не тянет лишнюю нагрузку/подписки
@@ -160,22 +157,6 @@ api:
         action: assist_satellite.set_preroll_seconds
         data:
           value: "${preroll_skip_s}"
-  services:
-    - service: set_mic_hw
-      variables:
-        mic_gain: int
-        va_gain: int
-        mww_gain: int
-      then:
-        - lambda: |-
-            id(g_mic_gain) = (int) mic_gain;
-            id(g_va_gain) = (int) va_gain;
-            id(g_mww_gain) = (int) mww_gain;
-            id(external_mic)->set_mic_gain((float) mic_gain);
-            auto *va_src = id(voice_asst)->get_microphone_source();
-            if (va_src != nullptr) { va_src->set_gain_factor((int) va_gain); }
-            auto *mww_src = id(mww)->get_microphone_source();
-            if (mww_src != nullptr) { mww_src->set_gain_factor((int) mww_gain); }
 
 ota:
   - platform: esphome
@@ -848,17 +829,3 @@ select:
         } else if (x == "0.98 sensitive") {
           id(${id_2}).set_probability_cutoff(250);
         }
-
-globals:
-  - id: g_mic_gain
-    type: int
-    restore_value: yes
-    initial_value: '0'
-  - id: g_va_gain
-    type: int
-    restore_value: yes
-    initial_value: '1'
-  - id: g_mww_gain
-    type: int
-    restore_value: yes
-    initial_value: '2'
