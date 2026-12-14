@@ -553,7 +553,7 @@ switch:
     name: Night Mode Switch
     id: night_mode
     optimistic: true
-    restore_mode: RESTORE_DEFAULT_OFF
+    restore_mode: ALWAYS_OFF
     entity_category: config
     on_turn_on:
       - script.execute: reset_led
