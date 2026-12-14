@@ -187,7 +187,7 @@ wifi:
   password: !secret wifi_password
   power_save_mode: none
   # Адрес моего экземпляра ec4 (OTA/логи); для своей сборки смените/уберите.
-  use_address: "192.168.0.128"
+  use_address: "192.168.0.127"
   ap:
     ssid: ${name}
     password: !secret ap_password
@@ -628,10 +628,9 @@ light:
           name: "Idle"
           update_interval: 40ms
           lambda: |-
-            const int n = it.size();
             static float head = 0.0f;     // позиция "головы" кометы
             head += 0.35f;                // скорость движения по кольцу
-            if (head >= n) head -= n;
+            if (head >= it.size()) head -= it.size();
             float rms = id(external_mic)->is_running() ? id(external_mic)->get_vu() : 0.0f;
             float db = 20.0f * log10f(rms / 32768.0f + 0.000001f);
             float norm = (db - (${idle_db_min})) / ((${idle_db_max}) - (${idle_db_min}));
@@ -650,17 +649,15 @@ light:
               g = 1.0f - t;
               b = 0.0f;
             }
-            const int tail = 14;          // длина хвоста (LED) — было 10
+            // Комета: голова + хвост = 8 LED из 24, линейный спад к чёрному.
+            // Было 14 LED (tail=14) и подложка 6% на всё кольцо — вне кометы
+            // диоды светились слабым зелёным; 14.12 подложка убрана.
             int h = (int) head;
-            for (int i = 0; i < n; i++) {
+            for (int i = 0; i < it.size(); i++) {
               int d = h - i;
-              if (d < 0) d += n;
-              float f = 1.0f - (float) d / tail;
-              // Было: f = f*f (квадратичный спад — хвост почти чёрный,
-              // кольцо выглядело тусклым), затем линейный спад + подложка 6%
-              // на всё кольцо. Подложка убрана 14.12: вне кометы диоды светились
-              // слабым зелёным (цветом кометы) — теперь вне кометы строго чёрный.
-              float k = (f > 0.0f ? f : 0.0f);
+              if (d < 0) d += it.size();
+              float k = 1.0f - (float) d / 8.0f;   // 8 — длина кометы, LED
+              if (k < 0.0f) k = 0.0f;
               it[i] = Color((int) (r * 255.0f * k), (int) (g * 255.0f * k), (int) (b * 255.0f * k));
             }
       # === Ассистент отвечает: кольцо дышит в такт аудио (PCM-тап) ===
